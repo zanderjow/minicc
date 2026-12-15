@@ -1,0 +1,1213 @@
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "minicc/ast.h"
+#include "minicc/diagnostic.h"
+#include "minicc/interpreter.h"
+#include "minicc/lexer.h"
+#include "minicc/parser.h"
+#include "minicc/sema.h"
+#include "minicc/token.h"
+
+namespace {
+
+class TestRunner {
+public:
+    void expect(bool condition, std::string_view message, int line) {
+        if (!condition) {
+            ++failures_;
+            std::cerr << "[FAIL] line " << line << ": " << message << '\n';
+        }
+    }
+
+    void expect_eq_str(std::string_view actual, std::string_view expected,
+                       std::string_view label, int line) {
+        if (actual != expected) {
+            ++failures_;
+            std::cerr << "[FAIL] line " << line << " (" << label << "):\n"
+                      << "  expected:\n"
+                      << expected << "\n  actual:\n"
+                      << actual << '\n';
+        }
+    }
+
+    [[nodiscard]] int failures() const noexcept { return failures_; }
+
+private:
+    int failures_{0};
+};
+
+[[nodiscard]] minicc::ParseResult parse_source(std::string_view source,
+                                               TestRunner& runner, int line) {
+    minicc::Lexer lexer(source);
+    const minicc::LexResult lex = lexer.tokenize();
+    runner.expect(lex.ok(), "source should lex cleanly", line);
+    const minicc::Parser parser(lex.tokens);
+    return parser.parse();
+}
+
+struct AnalyzedProgram {
+    minicc::ParseResult parsed;
+    minicc::SemaResult sema;
+};
+
+[[nodiscard]] AnalyzedProgram analyze_source(std::string_view source,
+                                             TestRunner& runner, int line) {
+    minicc::ParseResult parsed = parse_source(source, runner, line);
+    runner.expect(parsed.ok(), "source should parse cleanly", line);
+    minicc::SemaResult sema;
+    if (parsed.ok()) {
+        const minicc::SemanticAnalyzer analyzer(*parsed.program);
+        sema = analyzer.analyze();
+    }
+    return AnalyzedProgram{
+        .parsed = std::move(parsed),
+        .sema = std::move(sema),
+    };
+}
+
+[[nodiscard]] bool has_diagnostic_containing(
+    const std::vector<minicc::Diagnostic>& diagnostics,
+    std::string_view needle) {
+    return std::ranges::any_of(
+        diagnostics, [needle](const minicc::Diagnostic& diag) {
+            return diag.message.find(needle) != std::string::npos;
+        });
+}
+
+void test_lexer_tokens_and_operators(TestRunner& runner) {
+    const std::string_view source =
+        "struct if else while return int float _id1\n"
+        "+ - * / && || ! = == != < <= > >=\n"
+        ", ; ( ) [ ] { } .\n";
+
+    minicc::Lexer lexer(source);
+    const minicc::LexResult res = lexer.tokenize();
+    runner.expect(res.ok(), "keywords/operators/delimiters should lex cleanly",
+                  __LINE__);
+
+    const std::vector<minicc::TokenType> expected = {
+        minicc::TokenType::Struct,   minicc::TokenType::If,
+        minicc::TokenType::Else,     minicc::TokenType::While,
+        minicc::TokenType::Return,   minicc::TokenType::Type,
+        minicc::TokenType::Type,     minicc::TokenType::Id,
+        minicc::TokenType::Plus,     minicc::TokenType::Minus,
+        minicc::TokenType::Star,     minicc::TokenType::Div,
+        minicc::TokenType::And,      minicc::TokenType::Or,
+        minicc::TokenType::Not,      minicc::TokenType::AssignOp,
+        minicc::TokenType::RelOp,    minicc::TokenType::RelOp,
+        minicc::TokenType::RelOp,    minicc::TokenType::RelOp,
+        minicc::TokenType::RelOp,    minicc::TokenType::RelOp,
+        minicc::TokenType::Comma,    minicc::TokenType::Semi,
+        minicc::TokenType::Lp,       minicc::TokenType::Rp,
+        minicc::TokenType::Lb,       minicc::TokenType::Rb,
+        minicc::TokenType::Lc,       minicc::TokenType::Rc,
+        minicc::TokenType::Dot,      minicc::TokenType::Eof,
+    };
+
+    runner.expect(res.tokens.size() == expected.size(),
+                  "token count should match", __LINE__);
+    if (res.tokens.size() == expected.size()) {
+        for (std::size_t idx = 0; idx < expected.size(); ++idx) {
+            runner.expect(res.tokens[idx].type == expected[idx],
+                          "token type mismatch at index " + std::to_string(idx),
+                          __LINE__);
+        }
+    }
+}
+
+void test_lexer_numbers_comments_and_whitespace(TestRunner& runner) {
+    const std::string_view source =
+        "\t0 42 010 077 0x1A 0Xff\r\n"
+        "1.5 1. .5 1e3 1.2E-4 .5e+2\n"
+        "/* block with / slash\n"
+        "   across lines */ int ok // trailing comment at EOF";
+
+    minicc::Lexer lexer(source);
+    const minicc::LexResult res = lexer.tokenize();
+    runner.expect(res.ok(), "numbers/comments/CRLF/tabs should lex cleanly",
+                  __LINE__);
+
+    runner.expect(res.tokens.size() == 15, "expected 15 tokens", __LINE__);
+    if (res.tokens.size() == 15) {
+        const std::vector<std::int64_t> expected_ints = {0, 42, 8, 63, 26, 255};
+        for (std::size_t idx = 0; idx < expected_ints.size(); ++idx) {
+            runner.expect(res.tokens[idx].type == minicc::TokenType::Int,
+                          "expected INT token", __LINE__);
+            runner.expect(res.tokens[idx].int_value == expected_ints[idx],
+                          "integer value mismatch", __LINE__);
+        }
+        for (std::size_t idx = 6; idx < 12; ++idx) {
+            runner.expect(res.tokens[idx].type == minicc::TokenType::Float,
+                          "expected FLOAT token", __LINE__);
+        }
+        runner.expect(res.tokens[12].type == minicc::TokenType::Type &&
+                          res.tokens[12].line == 4 &&
+                          res.tokens[12].column == 20,
+                      "block comment should advance line and column count",
+                      __LINE__);
+        runner.expect(res.tokens[13].type == minicc::TokenType::Id &&
+                          res.tokens[13].lexeme == "ok",
+                      "identifier after block comment should lex", __LINE__);
+    }
+}
+
+void test_parser_baseline_valid_program(TestRunner& runner) {
+    const std::string_view source =
+        "int main()\n"
+        "{\n"
+        "    int a = 10;\n"
+        "    int b = 010;\n"
+        "    int c = 0x1A;\n"
+        "    -(a);\n"
+        "    return c;\n"
+        "}\n";
+
+    const minicc::ParseResult parsed = parse_source(source, runner, __LINE__);
+    runner.expect(parsed.ok(), "valid program should parse cleanly", __LINE__);
+
+    const std::string_view expected =
+        "Program\n"
+        "  FunctionDecl int main() (line 1)\n"
+        "    BlockStmt (line 2)\n"
+        "      VarDecl int a (line 3)\n"
+        "        LiteralExpr 10 (line 3)\n"
+        "      VarDecl int b (line 4)\n"
+        "        LiteralExpr 8 (line 4)\n"
+        "      VarDecl int c (line 5)\n"
+        "        LiteralExpr 26 (line 5)\n"
+        "      ExprStmt (line 6)\n"
+        "        UnaryExpr - (line 6)\n"
+        "          VarExpr a (line 6)\n"
+        "      ReturnStmt (line 7)\n"
+        "        VarExpr c (line 7)\n";
+
+    if (parsed.ok()) {
+        runner.expect_eq_str(minicc::format_ast(*parsed.program), expected,
+                             "baseline valid program", __LINE__);
+    }
+}
+
+void test_parser_empty_and_multi_function(TestRunner& runner) {
+    {
+        const minicc::ParseResult parsed = parse_source("", runner, __LINE__);
+        runner.expect(parsed.ok(), "empty input should parse", __LINE__);
+        if (parsed.ok()) {
+            runner.expect_eq_str(minicc::format_ast(*parsed.program),
+                                 "Program\n", "empty input AST", __LINE__);
+        }
+    }
+
+    {
+        const std::string_view source =
+            "int f() { return 1; }\n"
+            "float g() { }\n";
+        const minicc::ParseResult parsed =
+            parse_source(source, runner, __LINE__);
+        runner.expect(parsed.ok(), "multi-function source should parse",
+                      __LINE__);
+        if (parsed.ok()) {
+            runner.expect(parsed.program->declarations.size() == 2,
+                          "expected 2 top-level functions", __LINE__);
+        }
+    }
+}
+
+void test_parser_operator_precedence_and_associativity(TestRunner& runner) {
+    {
+        const std::string_view source =
+            "int main() {\n"
+            "    a = b = 1 + 2 * 3 - 4 / 2;\n"
+            "}\n";
+        const minicc::ParseResult parsed =
+            parse_source(source, runner, __LINE__);
+        runner.expect(parsed.ok(), "arithmetic and assignment should parse",
+                      __LINE__);
+
+        const std::string_view expected =
+            "Program\n"
+            "  FunctionDecl int main() (line 1)\n"
+            "    BlockStmt (line 1)\n"
+            "      ExprStmt (line 2)\n"
+            "        AssignExpr (line 2)\n"
+            "          VarExpr a (line 2)\n"
+            "          AssignExpr (line 2)\n"
+            "            VarExpr b (line 2)\n"
+            "            BinaryExpr - (line 2)\n"
+            "              BinaryExpr + (line 2)\n"
+            "                LiteralExpr 1 (line 2)\n"
+            "                BinaryExpr * (line 2)\n"
+            "                  LiteralExpr 2 (line 2)\n"
+            "                  LiteralExpr 3 (line 2)\n"
+            "              BinaryExpr / (line 2)\n"
+            "                LiteralExpr 4 (line 2)\n"
+            "                LiteralExpr 2 (line 2)\n";
+
+        if (parsed.ok()) {
+            runner.expect_eq_str(minicc::format_ast(*parsed.program), expected,
+                                 "assign right-assoc and arithmetic precedence",
+                                 __LINE__);
+        }
+    }
+
+    {
+        const std::string_view source =
+            "int main() {\n"
+            "    int r = a || b && c == d < e + !-f;\n"
+            "}\n";
+        const minicc::ParseResult parsed =
+            parse_source(source, runner, __LINE__);
+        runner.expect(parsed.ok(), "full precedence ladder should parse",
+                      __LINE__);
+
+        const std::string_view expected =
+            "Program\n"
+            "  FunctionDecl int main() (line 1)\n"
+            "    BlockStmt (line 1)\n"
+            "      VarDecl int r (line 2)\n"
+            "        BinaryExpr || (line 2)\n"
+            "          VarExpr a (line 2)\n"
+            "          BinaryExpr && (line 2)\n"
+            "            VarExpr b (line 2)\n"
+            "            BinaryExpr == (line 2)\n"
+            "              VarExpr c (line 2)\n"
+            "              BinaryExpr < (line 2)\n"
+            "                VarExpr d (line 2)\n"
+            "                BinaryExpr + (line 2)\n"
+            "                  VarExpr e (line 2)\n"
+            "                  UnaryExpr ! (line 2)\n"
+            "                    UnaryExpr - (line 2)\n"
+            "                      VarExpr f (line 2)\n";
+
+        if (parsed.ok()) {
+            runner.expect_eq_str(minicc::format_ast(*parsed.program), expected,
+                                 "full precedence ladder", __LINE__);
+        }
+    }
+}
+
+void test_parser_float_and_calls(TestRunner& runner) {
+    const std::string_view source =
+        "float calc(float x) {\n"
+        "    return foo(x, bar(), (1.5 + 2.0) * 3);\n"
+        "}\n";
+    const minicc::ParseResult parsed = parse_source(source, runner, __LINE__);
+    runner.expect(parsed.ok(), "float and call expressions should parse",
+                  __LINE__);
+
+    const std::string_view expected =
+        "Program\n"
+        "  FunctionDecl float calc(float x) (line 1)\n"
+        "    BlockStmt (line 1)\n"
+        "      ReturnStmt (line 2)\n"
+        "        CallExpr foo (line 2)\n"
+        "          VarExpr x (line 2)\n"
+        "          CallExpr bar (line 2)\n"
+        "          BinaryExpr * (line 2)\n"
+        "            BinaryExpr + (line 2)\n"
+        "              LiteralExpr 1.5 (line 2)\n"
+        "              LiteralExpr 2.0 (line 2)\n"
+        "            LiteralExpr 3 (line 2)\n";
+
+    if (parsed.ok()) {
+        runner.expect_eq_str(minicc::format_ast(*parsed.program), expected,
+                             "float and nested call AST", __LINE__);
+    }
+}
+
+void test_parser_control_flow_and_dangling_else(TestRunner& runner) {
+    const std::string_view source =
+        "int main() {\n"
+        "    if (a) if (b) x = 1; else x = 2;\n"
+        "    while (i < 10) {\n"
+        "        i = i + 1;\n"
+        "    }\n"
+        "}\n";
+    const minicc::ParseResult parsed = parse_source(source, runner, __LINE__);
+    runner.expect(parsed.ok(), "if/else and while should parse", __LINE__);
+
+    const std::string_view expected =
+        "Program\n"
+        "  FunctionDecl int main() (line 1)\n"
+        "    BlockStmt (line 1)\n"
+        "      IfStmt (line 2)\n"
+        "        Condition\n"
+        "          VarExpr a (line 2)\n"
+        "        Then\n"
+        "          IfStmt (line 2)\n"
+        "            Condition\n"
+        "              VarExpr b (line 2)\n"
+        "            Then\n"
+        "              ExprStmt (line 2)\n"
+        "                AssignExpr (line 2)\n"
+        "                  VarExpr x (line 2)\n"
+        "                  LiteralExpr 1 (line 2)\n"
+        "            Else\n"
+        "              ExprStmt (line 2)\n"
+        "                AssignExpr (line 2)\n"
+        "                  VarExpr x (line 2)\n"
+        "                  LiteralExpr 2 (line 2)\n"
+        "      WhileStmt (line 3)\n"
+        "        Condition\n"
+        "          BinaryExpr < (line 3)\n"
+        "            VarExpr i (line 3)\n"
+        "            LiteralExpr 10 (line 3)\n"
+        "        Body\n"
+        "          BlockStmt (line 3)\n"
+        "            ExprStmt (line 4)\n"
+        "              AssignExpr (line 4)\n"
+        "                VarExpr i (line 4)\n"
+        "                BinaryExpr + (line 4)\n"
+        "                  VarExpr i (line 4)\n"
+        "                  LiteralExpr 1 (line 4)\n";
+
+    if (parsed.ok()) {
+        runner.expect_eq_str(minicc::format_ast(*parsed.program), expected,
+                             "dangling else and while AST", __LINE__);
+    }
+}
+
+void test_parser_declarations_and_mixed_blocks(TestRunner& runner) {
+    const std::string_view source =
+        "int g = 1, h;\n"
+        "int sum(int a, int b) {\n"
+        "    int x;\n"
+        "    x = a + b;\n"
+        "    int p = 1, q, r = 2;\n"
+        "    { int nested = x; }\n"
+        "    return x + p + r;\n"
+        "}\n";
+    const minicc::ParseResult parsed = parse_source(source, runner, __LINE__);
+    runner.expect(parsed.ok(),
+                  "globals, multi-decls, and mixed blocks should parse",
+                  __LINE__);
+
+    const std::string_view expected =
+        "Program\n"
+        "  VarDecl int g (line 1)\n"
+        "    LiteralExpr 1 (line 1)\n"
+        "  VarDecl int h (line 1)\n"
+        "  FunctionDecl int sum(int a, int b) (line 2)\n"
+        "    BlockStmt (line 2)\n"
+        "      VarDecl int x (line 3)\n"
+        "      ExprStmt (line 4)\n"
+        "        AssignExpr (line 4)\n"
+        "          VarExpr x (line 4)\n"
+        "          BinaryExpr + (line 4)\n"
+        "            VarExpr a (line 4)\n"
+        "            VarExpr b (line 4)\n"
+        "      VarDecl int p (line 5)\n"
+        "        LiteralExpr 1 (line 5)\n"
+        "      VarDecl int q (line 5)\n"
+        "      VarDecl int r (line 5)\n"
+        "        LiteralExpr 2 (line 5)\n"
+        "      BlockStmt (line 6)\n"
+        "        VarDecl int nested (line 6)\n"
+        "          VarExpr x (line 6)\n"
+        "      ReturnStmt (line 7)\n"
+        "        BinaryExpr + (line 7)\n"
+        "          BinaryExpr + (line 7)\n"
+        "            VarExpr x (line 7)\n"
+        "            VarExpr p (line 7)\n"
+        "          VarExpr r (line 7)\n";
+
+    if (parsed.ok()) {
+        runner.expect_eq_str(minicc::format_ast(*parsed.program), expected,
+                             "declarations and mixed block AST", __LINE__);
+    }
+}
+
+void test_lexical_errors(TestRunner& runner) {
+    const std::vector<std::string_view> bad_inputs = {
+        "int main() { @ }",
+        "int a = 1 & 2;",
+        "int a = 1 | 2;",
+        "/* unterminated comment",
+        "int a = 08;",
+        "int a = 0x;",
+        "float f = 1e+;",
+        "int big = 99999999999999999999999999999;",
+    };
+
+    for (const std::string_view input : bad_inputs) {
+        minicc::Lexer lexer(input);
+        const minicc::LexResult res = lexer.tokenize();
+        runner.expect(!res.ok(),
+                      "expected lexical error for input: " + std::string(input),
+                      __LINE__);
+        if (!res.diagnostics.empty()) {
+            runner.expect(res.diagnostics.front().kind ==
+                              minicc::DiagnosticKind::Lexical,
+                          "diagnostic kind should be Lexical", __LINE__);
+        }
+    }
+}
+
+void test_syntactical_errors(TestRunner& runner) {
+    {
+        const std::string_view source =
+            "int main() {\n"
+            "    int a = 1\n"
+            "    return a;\n"
+            "}\n";
+        const minicc::ParseResult parsed =
+            parse_source(source, runner, __LINE__);
+        runner.expect(!parsed.ok(), "missing semicolon should fail parsing",
+                      __LINE__);
+        if (!parsed.diagnostics.empty()) {
+            runner.expect_eq_str(
+                minicc::format_diagnostic(parsed.diagnostics.front()),
+                "Error type (Syntactical) at line 3, col 5.",
+                "missing semicolon diagnostic", __LINE__);
+        }
+    }
+
+    {
+        const std::string_view source = "int main() {\n";
+        const minicc::ParseResult parsed =
+            parse_source(source, runner, __LINE__);
+        runner.expect(!parsed.ok(), "unclosed block should fail parsing",
+                      __LINE__);
+        if (!parsed.diagnostics.empty()) {
+            runner.expect(parsed.diagnostics.front().kind ==
+                              minicc::DiagnosticKind::Syntactical,
+                          "unclosed block diagnostic kind", __LINE__);
+        }
+    }
+
+    {
+        const std::string_view source =
+            "int main() {\n"
+            "    int a = ;\n"
+            "    if (a == 1 {\n"
+            "        return a;\n"
+            "    }\n"
+            "}\n";
+        const minicc::ParseResult parsed =
+            parse_source(source, runner, __LINE__);
+        runner.expect(!parsed.ok(),
+                      "multiple syntax errors should fail parsing", __LINE__);
+        runner.expect(parsed.diagnostics.size() >= 2,
+                      "error recovery should report multiple diagnostics",
+                      __LINE__);
+        if (parsed.diagnostics.size() >= 2) {
+            runner.expect(parsed.diagnostics[0].line == 2,
+                          "first error should be at line 2", __LINE__);
+            runner.expect(parsed.diagnostics[1].line == 3,
+                          "second error should be at line 3", __LINE__);
+        }
+    }
+}
+
+void test_sema_type_inference_and_widening(TestRunner& runner) {
+    const std::string_view source =
+        "float widen_ret(int x) {\n"
+        "    return x;\n"
+        "}\n"
+        "int main() {\n"
+        "    int a = 1, b = 2;\n"
+        "    float f = a + 2.5;\n"
+        "    f = a;\n"
+        "    int cmp = f == a;\n"
+        "    int logic = (f && a) || !f;\n"
+        "    float neg_f = -f;\n"
+        "    int chain = a = b = 3;\n"
+        "    if (f) {\n"
+        "        while (neg_f) {\n"
+        "            neg_f = 0;\n"
+        "        }\n"
+        "    }\n"
+        "    return cmp + logic + chain;\n"
+        "}\n";
+
+    const AnalyzedProgram analyzed = analyze_source(source, runner, __LINE__);
+    runner.expect(analyzed.sema.ok(),
+                  "valid widening/numeric program should pass sema", __LINE__);
+    if (!analyzed.parsed.ok()) {
+        return;
+    }
+
+    const auto& main_fn =
+        std::get<minicc::FunctionDecl>(analyzed.parsed.program->declarations[1]);
+    const auto& body = std::get<minicc::BlockStmt>(main_fn.body->node);
+
+    const auto& f_decl = std::get<minicc::VarDecl>(body.statements[2]->node);
+    runner.expect(analyzed.sema.type_of(f_decl.initializer.get()) ==
+                      minicc::TypeKind::Float,
+                  "int + float should infer Float", __LINE__);
+
+    const auto& cmp_decl = std::get<minicc::VarDecl>(body.statements[4]->node);
+    runner.expect(analyzed.sema.type_of(cmp_decl.initializer.get()) ==
+                      minicc::TypeKind::Int,
+                  "float == int should infer Int", __LINE__);
+
+    const auto& logic_decl =
+        std::get<minicc::VarDecl>(body.statements[5]->node);
+    runner.expect(analyzed.sema.type_of(logic_decl.initializer.get()) ==
+                      minicc::TypeKind::Int,
+                  "logical ops on float/int should infer Int", __LINE__);
+
+    const auto& neg_f_decl =
+        std::get<minicc::VarDecl>(body.statements[6]->node);
+    runner.expect(analyzed.sema.type_of(neg_f_decl.initializer.get()) ==
+                      minicc::TypeKind::Float,
+                  "unary negate on float should infer Float", __LINE__);
+
+    const auto& chain_decl =
+        std::get<minicc::VarDecl>(body.statements[7]->node);
+    runner.expect(analyzed.sema.type_of(chain_decl.initializer.get()) ==
+                      minicc::TypeKind::Int,
+                  "chained int assignment should infer Int", __LINE__);
+}
+
+void test_sema_scoping_and_shadowing(TestRunner& runner) {
+    const std::string_view source =
+        "int g = 10;\n"
+        "int compute(int x) {\n"
+        "    int y = g + x;\n"
+        "    {\n"
+        "        float x = x + 1.5;\n"
+        "        int g = 2;\n"
+        "        float local_sum = x + g;\n"
+        "    }\n"
+        "    int back_to_int = x + g;\n"
+        "    return y + back_to_int;\n"
+        "}\n";
+
+    const AnalyzedProgram analyzed = analyze_source(source, runner, __LINE__);
+    runner.expect(analyzed.sema.ok(),
+                  "block shadowing and outer-init reference should pass sema",
+                  __LINE__);
+}
+
+void test_sema_recursion_and_forward_calls(TestRunner& runner) {
+    const std::string_view source =
+        "int main() {\n"
+        "    float r = add_f(fact(5), 2);\n"
+        "    return is_even(4);\n"
+        "}\n"
+        "int fact(int n) {\n"
+        "    if (n <= 1) return 1;\n"
+        "    return n * fact(n - 1);\n"
+        "}\n"
+        "int is_even(int n) {\n"
+        "    if (n == 0) return 1;\n"
+        "    return is_odd(n - 1);\n"
+        "}\n"
+        "int is_odd(int n) {\n"
+        "    if (n == 0) return 0;\n"
+        "    return is_even(n - 1);\n"
+        "}\n"
+        "float add_f(float a, float b) {\n"
+        "    return a + b;\n"
+        "}\n";
+
+    const AnalyzedProgram analyzed = analyze_source(source, runner, __LINE__);
+    runner.expect(
+        analyzed.sema.ok(),
+        "direct recursion, mutual recursion, and forward calls should pass",
+        __LINE__);
+}
+
+void test_sema_undeclared_and_redefinition_errors(TestRunner& runner) {
+    {
+        const std::string_view source =
+            "int main() {\n"
+            "    int x = x;\n"
+            "    int y = ghost + 1;\n"
+            "    return missing_fn(1);\n"
+            "}\n";
+        const AnalyzedProgram analyzed =
+            analyze_source(source, runner, __LINE__);
+        runner.expect(!analyzed.sema.ok(),
+                      "undeclared identifiers should fail sema", __LINE__);
+        runner.expect(analyzed.sema.diagnostics.size() == 3,
+                      "poison type should prevent cascading diagnostics",
+                      __LINE__);
+        if (!analyzed.sema.diagnostics.empty()) {
+            runner.expect(analyzed.sema.diagnostics.front().kind ==
+                              minicc::DiagnosticKind::Semantic,
+                          "diagnostic kind should be Semantic", __LINE__);
+            runner.expect_eq_str(
+                minicc::format_diagnostic(analyzed.sema.diagnostics.front()),
+                "Error type (Semantic) at line 2, col 13: use of undeclared "
+                "identifier 'x'.",
+                "semantic diagnostic formatting with line and column",
+                __LINE__);
+        }
+    }
+
+    {
+        const std::string_view source =
+            "int dup = 1;\n"
+            "int dup = 2;\n"
+            "int f(int a, int a) {\n"
+            "    int a = 3;\n"
+            "    int local = 1;\n"
+            "    int local = 2;\n"
+            "    return a + local;\n"
+            "}\n"
+            "int f = 10;\n";
+        const AnalyzedProgram analyzed =
+            analyze_source(source, runner, __LINE__);
+        runner.expect(!analyzed.sema.ok(),
+                      "redefinitions should fail semantic analysis", __LINE__);
+        runner.expect(has_diagnostic_containing(analyzed.sema.diagnostics,
+                                                "redefinition of 'dup'"),
+                      "should report duplicate global variable", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "redefinition of parameter 'a'"),
+                      "should report duplicate parameter", __LINE__);
+        runner.expect(has_diagnostic_containing(analyzed.sema.diagnostics,
+                                                "redefinition of 'a'"),
+                      "should reject local var redeclaring parameter",
+                      __LINE__);
+        runner.expect(has_diagnostic_containing(analyzed.sema.diagnostics,
+                                                "redefinition of 'local'"),
+                      "should report duplicate local variable", __LINE__);
+        runner.expect(has_diagnostic_containing(analyzed.sema.diagnostics,
+                                                "redefinition of 'f'"),
+                      "should report global var colliding with function",
+                      __LINE__);
+    }
+}
+
+void test_sema_duplicate_function_preserves_first_signature(
+    TestRunner& runner) {
+    const std::string_view source =
+        "int foo(int a) {\n"
+        "    return a;\n"
+        "}\n"
+        "int foo(float b) {\n"
+        "    return 0;\n"
+        "}\n"
+        "int main() {\n"
+        "    int ok = foo(1);\n"
+        "    int bad = foo(1.5);\n"
+        "    return ok + bad;\n"
+        "}\n";
+
+    const AnalyzedProgram analyzed = analyze_source(source, runner, __LINE__);
+    runner.expect(!analyzed.sema.ok(),
+                  "duplicate function definition should fail sema", __LINE__);
+    runner.expect(analyzed.sema.diagnostics.size() == 2,
+                  "should report duplicate function once and narrowing call",
+                  __LINE__);
+    runner.expect(has_diagnostic_containing(analyzed.sema.diagnostics,
+                                            "redefinition of function 'foo'"),
+                  "should report duplicate function 'foo'", __LINE__);
+    runner.expect(
+        has_diagnostic_containing(
+            analyzed.sema.diagnostics,
+            "cannot convert argument 1 of type 'float' to parameter type "
+            "'int'"),
+        "calls should check against first registered signature of 'foo'",
+        __LINE__);
+}
+
+void test_sema_type_and_lvalue_errors(TestRunner& runner) {
+    const std::string_view source =
+        "int helper(int p) {\n"
+        "    return p;\n"
+        "}\n"
+        "int bad_returns() {\n"
+        "    return;\n"
+        "    return 1.5;\n"
+        "}\n"
+        "int main() {\n"
+        "    int a = 1.5;\n"
+        "    a = 2.5;\n"
+        "    1 = a;\n"
+        "    (a + 1) = 2;\n"
+        "    helper = 1;\n"
+        "    int v = a(1);\n"
+        "    int w = helper();\n"
+        "    int z = helper(1.5);\n"
+        "    return a + v + w + z;\n"
+        "}\n";
+
+    const AnalyzedProgram analyzed = analyze_source(source, runner, __LINE__);
+    runner.expect(!analyzed.sema.ok(),
+                  "narrowing, lvalue, and call errors should fail sema",
+                  __LINE__);
+    runner.expect(
+        has_diagnostic_containing(
+            analyzed.sema.diagnostics,
+            "missing return value in function returning 'int'"),
+        "should reject empty return in int function", __LINE__);
+    runner.expect(
+        has_diagnostic_containing(
+            analyzed.sema.diagnostics,
+            "cannot convert return value of type 'float' to return type 'int'"),
+        "should reject float return in int function", __LINE__);
+    runner.expect(
+        has_diagnostic_containing(
+            analyzed.sema.diagnostics,
+            "cannot initialize variable 'a' of type 'int' with value of type "
+            "'float'"),
+        "should reject float-to-int initialization", __LINE__);
+    runner.expect(
+        has_diagnostic_containing(
+            analyzed.sema.diagnostics,
+            "cannot assign value of type 'float' to variable of type 'int'"),
+        "should reject float-to-int assignment", __LINE__);
+    runner.expect(has_diagnostic_containing(analyzed.sema.diagnostics,
+                                            "expression is not assignable"),
+                  "should reject non-lvalue assignment", __LINE__);
+    runner.expect(has_diagnostic_containing(
+                      analyzed.sema.diagnostics,
+                      "'helper' is a function, not a variable"),
+                  "should reject assigning to function name", __LINE__);
+    runner.expect(has_diagnostic_containing(analyzed.sema.diagnostics,
+                                            "'a' is not a function"),
+                  "should reject calling a variable", __LINE__);
+    runner.expect(has_diagnostic_containing(
+                      analyzed.sema.diagnostics,
+                      "function 'helper' expects 1 argument(s), but got 0"),
+                  "should reject wrong argument count", __LINE__);
+    runner.expect(
+        has_diagnostic_containing(
+            analyzed.sema.diagnostics,
+            "cannot convert argument 1 of type 'float' to parameter type "
+            "'int'"),
+        "should reject float-to-int argument narrowing", __LINE__);
+}
+
+void test_sema_builtin_print(TestRunner& runner) {
+    const std::string_view valid_source =
+        "int main() {\n"
+        "    int r1 = print(42);\n"
+        "    int r2 = print(3.5);\n"
+        "    return r1 + r2;\n"
+        "}\n";
+    const AnalyzedProgram valid = analyze_source(valid_source, runner, __LINE__);
+    runner.expect(valid.sema.ok(),
+                  "builtin print should accept int and float and return int",
+                  __LINE__);
+
+    const std::string_view invalid_source =
+        "int print(int x) { return x; }\n"
+        "int main() {\n"
+        "    print();\n"
+        "    print(1, 2);\n"
+        "    return 0;\n"
+        "}\n";
+    const AnalyzedProgram invalid =
+        analyze_source(invalid_source, runner, __LINE__);
+    runner.expect(!invalid.sema.ok(), "invalid print usage should fail sema",
+                  __LINE__);
+    runner.expect(has_diagnostic_containing(invalid.sema.diagnostics,
+                                            "redefinition of function 'print'"),
+                  "should reject redefining builtin print", __LINE__);
+    runner.expect(has_diagnostic_containing(
+                      invalid.sema.diagnostics,
+                      "function 'print' expects 1 argument(s), but got 0"),
+                  "should reject print with 0 args", __LINE__);
+    runner.expect(has_diagnostic_containing(
+                      invalid.sema.diagnostics,
+                      "function 'print' expects 1 argument(s), but got 2"),
+                  "should reject print with 2 args", __LINE__);
+}
+
+struct ExecutedProgram {
+    minicc::RunResult run;
+    std::string output;
+};
+
+[[nodiscard]] ExecutedProgram execute_source(
+    std::string_view source, TestRunner& runner, int line,
+    minicc::InterpreterOptions options = {}) {
+    const AnalyzedProgram analyzed = analyze_source(source, runner, line);
+    runner.expect(analyzed.sema.ok(),
+                  "source should pass sema before interpretation", line);
+    std::ostringstream oss;
+    options.output = &oss;
+    minicc::RunResult run_result;
+    if (analyzed.parsed.ok() && analyzed.sema.ok()) {
+        const minicc::Interpreter interpreter(*analyzed.parsed.program,
+                                              options);
+        run_result = interpreter.run();
+    }
+    return ExecutedProgram{
+        .run = std::move(run_result),
+        .output = oss.str(),
+    };
+}
+
+void test_interpreter_arithmetic_and_types(TestRunner& runner) {
+    const std::string_view source =
+        "int g;\n"
+        "float gf;\n"
+        "float widen(float x) { return x + 1; }\n"
+        "int main() {\n"
+        "    int a = 1 + 2 * 3 - 4 / 2;\n"
+        "    int neg = -a;\n"
+        "    int b = !0 + !5;\n"
+        "    float f = a;\n"
+        "    f = widen(a) + gf;\n"
+        "    print(g);\n"
+        "    print(neg);\n"
+        "    print(b);\n"
+        "    print(f);\n"
+        "    return a + (f > 5.5) + (a == 5) + (a != 4) + (a <= 5) + (a >= 5);\n"
+        "}\n";
+
+    const ExecutedProgram exec = execute_source(source, runner, __LINE__);
+    runner.expect(exec.run.ok(), "arithmetic program should run cleanly",
+                  __LINE__);
+    runner.expect(exec.run.return_value.has_value() &&
+                      exec.run.return_value->is_int() &&
+                      exec.run.return_value->as_int() == 10,
+                  "main should return 10", __LINE__);
+    runner.expect_eq_str(exec.output, "0\n-5\n1\n6\n",
+                         "arithmetic print output", __LINE__);
+}
+
+void test_interpreter_short_circuit_and_control_flow(TestRunner& runner) {
+    const std::string_view source =
+        "int main() {\n"
+        "    int safe_and = 0 && (1 / 0);\n"
+        "    int safe_or = 1 || (1 / 0);\n"
+        "    int sum = 0;\n"
+        "    int i = 1;\n"
+        "    while (i <= 5) {\n"
+        "        if (i == 3) {\n"
+        "            sum = sum + 100;\n"
+        "        } else {\n"
+        "            sum = sum + i;\n"
+        "        }\n"
+        "        i = i + 1;\n"
+        "    }\n"
+        "    print(safe_and);\n"
+        "    print(safe_or);\n"
+        "    return sum;\n"
+        "}\n";
+
+    const ExecutedProgram exec = execute_source(source, runner, __LINE__);
+    runner.expect(exec.run.ok(), "short-circuit and control flow should succeed",
+                  __LINE__);
+    runner.expect(exec.run.return_value.has_value() &&
+                      exec.run.return_value->as_int() == 112,
+                  "sum should be 1 + 2 + 100 + 4 + 5 = 112", __LINE__);
+    runner.expect_eq_str(exec.output, "0\n1\n", "short-circuit output",
+                         __LINE__);
+}
+
+void test_interpreter_scoping_shadowing_and_globals(TestRunner& runner) {
+    const std::string_view source =
+        "int counter = 10;\n"
+        "int bump() {\n"
+        "    counter = counter + 5;\n"
+        "    return counter;\n"
+        "}\n"
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    {\n"
+        "        int x = 20;\n"
+        "        print(x);\n"
+        "        {\n"
+        "            int x = 300;\n"
+        "            print(x);\n"
+        "        }\n"
+        "        print(x);\n"
+        "    }\n"
+        "    print(x);\n"
+        "    print(bump());\n"
+        "    return counter + x;\n"
+        "}\n";
+
+    const ExecutedProgram exec = execute_source(source, runner, __LINE__);
+    runner.expect(exec.run.ok(), "scoping and globals should run cleanly",
+                  __LINE__);
+    runner.expect(exec.run.return_value.has_value() &&
+                      exec.run.return_value->as_int() == 16,
+                  "counter(15) + x(1) should equal 16", __LINE__);
+    runner.expect_eq_str(exec.output, "20\n300\n20\n1\n15\n",
+                         "shadowing and global output", __LINE__);
+}
+
+void test_interpreter_recursion_and_frame_isolation(TestRunner& runner) {
+    const std::string_view source =
+        "int is_even(int n) {\n"
+        "    if (n == 0) return 1;\n"
+        "    return is_odd(n - 1);\n"
+        "}\n"
+        "int is_odd(int n) {\n"
+        "    if (n == 0) return 0;\n"
+        "    return is_even(n - 1);\n"
+        "}\n"
+        "int fib(int n) {\n"
+        "    if (n <= 1) return n;\n"
+        "    return fib(n - 1) + fib(n - 2);\n"
+        "}\n"
+        "int main() {\n"
+        "    int f = fib(7);\n"
+        "    print(f);\n"
+        "    print(is_even(6));\n"
+        "    print(is_odd(6));\n"
+        "    return f;\n"
+        "}\n";
+
+    const ExecutedProgram exec = execute_source(source, runner, __LINE__);
+    runner.expect(exec.run.ok(), "recursion and mutual recursion should succeed",
+                  __LINE__);
+    runner.expect(exec.run.return_value.has_value() &&
+                      exec.run.return_value->as_int() == 13,
+                  "fib(7) should be 13", __LINE__);
+    runner.expect_eq_str(exec.output, "13\n1\n0\n", "recursion output",
+                         __LINE__);
+}
+
+void test_interpreter_main_implicit_return_and_float_format(
+    TestRunner& runner) {
+    const std::string_view int_main_src =
+        "int main() {\n"
+        "    float z = -0.0;\n"
+        "    print(z);\n"
+        "    print(3.25);\n"
+        "}\n";
+    const ExecutedProgram int_exec =
+        execute_source(int_main_src, runner, __LINE__);
+    runner.expect(int_exec.run.ok(),
+                  "int main() without explicit return should default to 0",
+                  __LINE__);
+    runner.expect(int_exec.run.return_value.has_value() &&
+                      int_exec.run.return_value->is_int() &&
+                      int_exec.run.return_value->as_int() == 0,
+                  "main() implicit return value should be 0", __LINE__);
+    runner.expect_eq_str(int_exec.output, "0\n3.25\n", "float format output",
+                         __LINE__);
+
+    const std::string_view float_main_src = "float main() { print(1); }\n";
+    const ExecutedProgram float_exec =
+        execute_source(float_main_src, runner, __LINE__);
+    runner.expect(float_exec.run.ok(),
+                  "float main() without explicit return should default to 0.0",
+                  __LINE__);
+    runner.expect(float_exec.run.return_value.has_value() &&
+                      float_exec.run.return_value->is_float() &&
+                      std::abs(float_exec.run.return_value->as_double()) < 1e-9,
+                  "float main() implicit return value should be 0.0", __LINE__);
+}
+
+void test_interpreter_runtime_errors(TestRunner& runner) {
+    {
+        const std::string_view int_div_zero =
+            "int main() { return 10 / (2 - 2); }\n";
+        const ExecutedProgram exec =
+            execute_source(int_div_zero, runner, __LINE__);
+        runner.expect(!exec.run.ok(), "int div by zero should fail", __LINE__);
+        runner.expect(
+            has_diagnostic_containing(exec.run.diagnostics, "division by zero"),
+            "should report division by zero for int", __LINE__);
+        runner.expect(
+            !exec.run.diagnostics.empty() &&
+                exec.run.diagnostics[0].kind == minicc::DiagnosticKind::Runtime,
+            "diagnostic kind should be Runtime", __LINE__);
+    }
+
+    {
+        const std::string_view float_div_zero =
+            "int main() { float x = 1.0 / 0.0; return 0; }\n";
+        const ExecutedProgram exec =
+            execute_source(float_div_zero, runner, __LINE__);
+        runner.expect(!exec.run.ok(), "float div by zero should fail",
+                      __LINE__);
+        runner.expect(
+            has_diagnostic_containing(exec.run.diagnostics, "division by zero"),
+            "should report division by zero for float", __LINE__);
+    }
+
+    {
+        const std::string_view missing_return =
+            "int foo(int x) {\n"
+            "    if (x > 0) return 1;\n"
+            "}\n"
+            "int main() { return foo(0); }\n";
+        const ExecutedProgram exec =
+            execute_source(missing_return, runner, __LINE__);
+        runner.expect(!exec.run.ok(),
+                      "non-main function falling off end should fail",
+                      __LINE__);
+        runner.expect(
+            has_diagnostic_containing(
+                exec.run.diagnostics,
+                "control reaches end of function 'foo' without return"),
+            "should report missing return in foo", __LINE__);
+    }
+
+    {
+        const std::string_view no_main = "int helper() { return 1; }\n";
+        const ExecutedProgram exec = execute_source(no_main, runner, __LINE__);
+        runner.expect(!exec.run.ok(), "missing main should fail", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          exec.run.diagnostics,
+                          "entry function 'main' not found"),
+                      "should report missing main", __LINE__);
+        if (!exec.run.diagnostics.empty()) {
+            runner.expect_eq_str(
+                minicc::format_diagnostic(exec.run.diagnostics[0]),
+                "Error type (Runtime): entry function 'main' not found.",
+                "locationless runtime diagnostic format", __LINE__);
+        }
+    }
+
+    {
+        const std::string_view main_with_params =
+            "int main(int argc) { return argc; }\n";
+        const ExecutedProgram exec =
+            execute_source(main_with_params, runner, __LINE__);
+        runner.expect(!exec.run.ok(), "main with parameters should fail",
+                      __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          exec.run.diagnostics,
+                          "entry function 'main' must take no parameters"),
+                      "should report main parameter error", __LINE__);
+    }
+
+    {
+        const std::string_view inf_rec =
+            "int boom(int n) { return boom(n + 1); }\n"
+            "int main() { return boom(0); }\n";
+        const ExecutedProgram exec = execute_source(
+            inf_rec, runner, __LINE__,
+            minicc::InterpreterOptions{.output = nullptr,
+                                       .max_call_depth = 32,
+                                       .max_steps = 100'000});
+        runner.expect(!exec.run.ok(), "infinite recursion should fail",
+                      __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          exec.run.diagnostics,
+                          "maximum call stack depth exceeded"),
+                      "should report call stack depth limit", __LINE__);
+    }
+
+    {
+        const std::string_view inf_loop =
+            "int main() { while (1) { } return 0; }\n";
+        const ExecutedProgram exec = execute_source(
+            inf_loop, runner, __LINE__,
+            minicc::InterpreterOptions{.output = nullptr,
+                                       .max_call_depth = 64,
+                                       .max_steps = 200});
+        runner.expect(!exec.run.ok(), "infinite loop should hit step limit",
+                      __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          exec.run.diagnostics,
+                          "execution step limit exceeded"),
+                      "should report step limit exceeded", __LINE__);
+    }
+
+    {
+        const std::string_view bad_return =
+            "int main() {\n"
+            "    int x = 1;\n"
+            "    return 1.5;\n"
+            "}\n";
+        const minicc::ParseResult parsed =
+            parse_source(bad_return, runner, __LINE__);
+        runner.expect(parsed.ok(), "bad_return should parse cleanly", __LINE__);
+        if (parsed.ok()) {
+            const minicc::Interpreter interpreter(*parsed.program);
+            const minicc::RunResult run = interpreter.run();
+            runner.expect(!run.ok(),
+                          "returning float from int function should fail",
+                          __LINE__);
+            runner.expect(
+                has_diagnostic_containing(
+                    run.diagnostics, "cannot narrow 'float' value to 'int'"),
+                "should report float-to-int narrowing on return", __LINE__);
+            if (!run.diagnostics.empty()) {
+                runner.expect(run.diagnostics[0].line == 3,
+                              "return narrowing error should point to line 3",
+                              __LINE__);
+                runner.expect(run.diagnostics[0].column == 5,
+                              "return narrowing error should point to col 5",
+                              __LINE__);
+            }
+        }
+    }
+}
+
+void run_lexer_suite(TestRunner& runner) {
+    test_lexer_tokens_and_operators(runner);
+    test_lexer_numbers_comments_and_whitespace(runner);
+}
+
+void run_parser_suite(TestRunner& runner) {
+    test_parser_baseline_valid_program(runner);
+    test_parser_empty_and_multi_function(runner);
+    test_parser_operator_precedence_and_associativity(runner);
+    test_parser_float_and_calls(runner);
+    test_parser_control_flow_and_dangling_else(runner);
+    test_parser_declarations_and_mixed_blocks(runner);
+}
+
+void run_sema_suite(TestRunner& runner) {
+    test_sema_type_inference_and_widening(runner);
+    test_sema_scoping_and_shadowing(runner);
+    test_sema_recursion_and_forward_calls(runner);
+    test_sema_undeclared_and_redefinition_errors(runner);
+    test_sema_duplicate_function_preserves_first_signature(runner);
+    test_sema_type_and_lvalue_errors(runner);
+    test_sema_builtin_print(runner);
+}
+
+void run_interpreter_suite(TestRunner& runner) {
+    test_interpreter_arithmetic_and_types(runner);
+    test_interpreter_short_circuit_and_control_flow(runner);
+    test_interpreter_scoping_shadowing_and_globals(runner);
+    test_interpreter_recursion_and_frame_isolation(runner);
+    test_interpreter_main_implicit_return_and_float_format(runner);
+    test_interpreter_runtime_errors(runner);
+}
+
+void run_error_suite(TestRunner& runner) {
+    test_lexical_errors(runner);
+    test_syntactical_errors(runner);
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    const std::span<char*> args(argv, static_cast<std::size_t>(argc));
+    const std::string_view suite = (args.size() > 1) ? args[1] : "all";
+
+    TestRunner runner;
+    if (suite == "lexer") {
+        run_lexer_suite(runner);
+    } else if (suite == "parser") {
+        run_parser_suite(runner);
+    } else if (suite == "sema") {
+        run_sema_suite(runner);
+    } else if (suite == "interpreter") {
+        run_interpreter_suite(runner);
+    } else if (suite == "errors") {
+        run_error_suite(runner);
+    } else if (suite == "all") {
+        run_lexer_suite(runner);
+        run_parser_suite(runner);
+        run_sema_suite(runner);
+        run_interpreter_suite(runner);
+        run_error_suite(runner);
+    } else {
+        std::cerr << "Unknown test suite: " << suite << '\n';
+        return 1;
+    }
+
+    if (runner.failures() != 0) {
+        std::cerr << runner.failures() << " assertion(s) failed.\n";
+        return 1;
+    }
+    return 0;
+}

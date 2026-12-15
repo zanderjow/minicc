@@ -1,0 +1,22 @@
+# Build outputs
+out/
+build/
+cmake-build-*/
+compile_commands.json
+CMakeCache.txt
+CMakeFiles/
+Testing/
+
+# Local CMake presets
+CMakePresets.json
+CMakeUserPresets.json
+
+# IDE & tool caches
+.vscode/
+.idea/
+.vs/
+.cache/
+
+# OS files
+.DS_Store
+Thumbs.db
