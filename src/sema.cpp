@@ -24,14 +24,64 @@ namespace {
     return type == TypeKind::Int || type == TypeKind::Float;
 }
 
+[[nodiscard]] bool is_arithmetic(TypeKind type) noexcept {
+    return type == TypeKind::Bool || type == TypeKind::Int ||
+           type == TypeKind::Float;
+}
+
+[[nodiscard]] bool is_integral(TypeKind type) noexcept {
+    return type == TypeKind::Bool || type == TypeKind::Int;
+}
+
+[[nodiscard]] bool is_printable(TypeKind type) noexcept {
+    return type == TypeKind::Int || type == TypeKind::Float ||
+           type == TypeKind::Bool || type == TypeKind::String;
+}
+
+[[nodiscard]] bool is_update_op(UnaryOp op) noexcept {
+    return op == UnaryOp::PreIncrement || op == UnaryOp::PreDecrement ||
+           op == UnaryOp::PostIncrement || op == UnaryOp::PostDecrement;
+}
+
+[[nodiscard]] BinaryOp compound_assign_binary_op(AssignOp op) noexcept {
+    switch (op) {
+        case AssignOp::AddAssign:
+            return BinaryOp::Add;
+        case AssignOp::SubAssign:
+            return BinaryOp::Sub;
+        case AssignOp::MulAssign:
+            return BinaryOp::Mul;
+        case AssignOp::DivAssign:
+            return BinaryOp::Div;
+        case AssignOp::ModAssign:
+            return BinaryOp::Mod;
+        case AssignOp::Assign:
+            break;
+    }
+    return BinaryOp::Add;
+}
+
 [[nodiscard]] bool is_assignable(TypeKind target, TypeKind source) noexcept {
     if (target == TypeKind::Error || source == TypeKind::Error) {
         return true;
     }
+    if (target == TypeKind::Void || source == TypeKind::Void ||
+        target == TypeKind::String || source == TypeKind::String) {
+        return false;
+    }
     if (target == source) {
         return true;
     }
-    return target == TypeKind::Float && source == TypeKind::Int;
+    if (target == TypeKind::Bool) {
+        return is_arithmetic(source);
+    }
+    if (target == TypeKind::Int) {
+        return source == TypeKind::Bool;
+    }
+    if (target == TypeKind::Float) {
+        return source == TypeKind::Int || source == TypeKind::Bool;
+    }
+    return false;
 }
 
 class ScopeGuard {
@@ -111,8 +161,15 @@ private:
             std::vector<TypeKind> param_types;
             param_types.reserve(fn->params.size());
             for (const auto& param : fn->params) {
-                param_types.push_back(
-                    resolve_type(param.type_name, param.line, param.column));
+                TypeKind param_type =
+                    resolve_type(param.type_name, param.line, param.column);
+                if (param_type == TypeKind::Void) {
+                    report_error(param.line, param.column,
+                                 "parameter '" + param.name +
+                                     "' cannot have type 'void'");
+                    param_type = TypeKind::Error;
+                }
+                param_types.push_back(param_type);
             }
 
             Symbol symbol{
@@ -148,8 +205,11 @@ private:
             parse_type_name(fn.return_type).value_or(TypeKind::Error);
 
         for (const auto& param : fn.params) {
-            const TypeKind param_type =
+            TypeKind param_type =
                 parse_type_name(param.type_name).value_or(TypeKind::Error);
+            if (param_type == TypeKind::Void) {
+                param_type = TypeKind::Error;
+            }
             Symbol param_sym{
                 .kind = SymbolKind::Variable,
                 .name = param.name,
@@ -181,8 +241,13 @@ private:
     }
 
     void check_var_decl(const VarDecl& var) {
-        const TypeKind var_type =
-            resolve_type(var.type_name, var.line, var.column);
+        TypeKind var_type = resolve_type(var.type_name, var.line, var.column);
+        if (var_type == TypeKind::Void) {
+            report_error(var.line, var.column,
+                         "cannot declare variable '" + var.name +
+                             "' with type 'void'");
+            var_type = TypeKind::Error;
+        }
 
         if (var.initializer != nullptr) {
             const TypeKind init_type = check_expr(*var.initializer);
@@ -218,6 +283,13 @@ private:
                 [&](const WhileStmt& while_stmt) {
                     check_while_stmt(while_stmt);
                 },
+                [&](const ForStmt& for_stmt) { check_for_stmt(for_stmt); },
+                [&](const BreakStmt&) {
+                    check_break_stmt(stmt.line, stmt.column);
+                },
+                [&](const ContinueStmt&) {
+                    check_continue_stmt(stmt.line, stmt.column);
+                },
                 [&](const ReturnStmt& ret) {
                     check_return_stmt(ret, stmt.line, stmt.column);
                 },
@@ -242,9 +314,9 @@ private:
 
     void check_condition(const Expr& condition) {
         const TypeKind cond_type = check_expr(condition);
-        if (cond_type != TypeKind::Error && !is_numeric(cond_type)) {
+        if (cond_type != TypeKind::Error && !is_arithmetic(cond_type)) {
             report_error(condition.line, condition.column,
-                         "condition must have numeric type, got '" +
+                         "condition must have numeric or bool type, got '" +
                              std::string(type_name(cond_type)) + "'");
         }
     }
@@ -265,14 +337,49 @@ private:
         if (while_stmt.condition != nullptr) {
             check_condition(*while_stmt.condition);
         }
+        ++loop_depth_;
         if (while_stmt.body != nullptr) {
             check_stmt(*while_stmt.body);
+        }
+        --loop_depth_;
+    }
+
+    void check_for_stmt(const ForStmt& for_stmt) {
+        const ScopeGuard guard(symbols_);
+        for (const auto& init_stmt : for_stmt.init) {
+            if (init_stmt != nullptr) {
+                check_stmt(*init_stmt);
+            }
+        }
+        if (for_stmt.condition != nullptr) {
+            check_condition(*for_stmt.condition);
+        }
+        if (for_stmt.step != nullptr) {
+            (void)check_expr(*for_stmt.step);
+        }
+        ++loop_depth_;
+        if (for_stmt.body != nullptr) {
+            check_stmt(*for_stmt.body);
+        }
+        --loop_depth_;
+    }
+
+    void check_break_stmt(int line, int column) {
+        if (loop_depth_ == 0) {
+            report_error(line, column, "break statement not within a loop");
+        }
+    }
+
+    void check_continue_stmt(int line, int column) {
+        if (loop_depth_ == 0) {
+            report_error(line, column, "continue statement not within a loop");
         }
     }
 
     void check_return_stmt(const ReturnStmt& ret, int line, int column) {
         if (ret.value == nullptr) {
-            if (current_return_type_ != TypeKind::Error) {
+            if (current_return_type_ != TypeKind::Void &&
+                current_return_type_ != TypeKind::Error) {
                 report_error(line, column,
                              "missing return value in function returning '" +
                                  std::string(type_name(current_return_type_)) +
@@ -282,6 +389,11 @@ private:
         }
 
         const TypeKind value_type = check_expr(*ret.value);
+        if (current_return_type_ == TypeKind::Void) {
+            report_error(ret.value->line, ret.value->column,
+                         "void function should not return a value");
+            return;
+        }
         if (!is_assignable(current_return_type_, value_type)) {
             report_error(ret.value->line, ret.value->column,
                          "cannot convert return value of type '" +
@@ -320,9 +432,16 @@ private:
 
     [[nodiscard]] static TypeKind check_literal_expr(
         const LiteralExpr& lit) noexcept {
-        return std::holds_alternative<std::int64_t>(lit.value)
-                   ? TypeKind::Int
-                   : TypeKind::Float;
+        if (std::holds_alternative<std::int64_t>(lit.value)) {
+            return TypeKind::Int;
+        }
+        if (std::holds_alternative<double>(lit.value)) {
+            return TypeKind::Float;
+        }
+        if (std::holds_alternative<bool>(lit.value)) {
+            return TypeKind::Bool;
+        }
+        return TypeKind::String;
     }
 
     [[nodiscard]] TypeKind check_var_expr(const VarExpr& var, int line,
@@ -346,11 +465,33 @@ private:
         if (unary.operand == nullptr) {
             return TypeKind::Error;
         }
+        if (is_update_op(unary.op)) {
+            if (!std::holds_alternative<VarExpr>(unary.operand->node)) {
+                (void)check_expr(*unary.operand);
+                report_error(unary.operand->line, unary.operand->column,
+                             "expression is not assignable");
+                return TypeKind::Error;
+            }
+            const TypeKind operand_type = check_expr(*unary.operand);
+            if (operand_type == TypeKind::Error) {
+                return TypeKind::Error;
+            }
+            if (!is_numeric(operand_type)) {
+                report_error(line, column,
+                             "invalid operand type '" +
+                                 std::string(type_name(operand_type)) +
+                                 "' for unary '" +
+                                 std::string(unary_op_symbol(unary.op)) + "'");
+                return TypeKind::Error;
+            }
+            return operand_type;
+        }
+
         const TypeKind operand_type = check_expr(*unary.operand);
         if (operand_type == TypeKind::Error) {
             return TypeKind::Error;
         }
-        if (!is_numeric(operand_type)) {
+        if (!is_arithmetic(operand_type)) {
             report_error(line, column,
                          "invalid operand type '" +
                              std::string(type_name(operand_type)) +
@@ -359,9 +500,59 @@ private:
             return TypeKind::Error;
         }
         if (unary.op == UnaryOp::LogicalNot) {
+            return TypeKind::Bool;
+        }
+        return operand_type == TypeKind::Float ? TypeKind::Float
+                                               : TypeKind::Int;
+    }
+
+    [[nodiscard]] TypeKind check_binary_result(BinaryOp op, TypeKind lhs_type,
+                                               TypeKind rhs_type, int line,
+                                               int column) {
+        if (op == BinaryOp::Mod) {
+            if (!is_integral(lhs_type) || !is_integral(rhs_type)) {
+                report_error(line, column,
+                             "invalid operand types '" +
+                                 std::string(type_name(lhs_type)) + "' and '" +
+                                 std::string(type_name(rhs_type)) +
+                                 "' for binary '%'");
+                return TypeKind::Error;
+            }
             return TypeKind::Int;
         }
-        return operand_type;
+
+        if (!is_arithmetic(lhs_type) || !is_arithmetic(rhs_type)) {
+            report_error(line, column,
+                         "invalid operand types '" +
+                             std::string(type_name(lhs_type)) + "' and '" +
+                             std::string(type_name(rhs_type)) +
+                             "' for binary '" +
+                             std::string(binary_op_symbol(op)) + "'");
+            return TypeKind::Error;
+        }
+
+        switch (op) {
+            case BinaryOp::Add:
+            case BinaryOp::Sub:
+            case BinaryOp::Mul:
+            case BinaryOp::Div:
+                return (lhs_type == TypeKind::Float ||
+                        rhs_type == TypeKind::Float)
+                           ? TypeKind::Float
+                           : TypeKind::Int;
+            case BinaryOp::Mod:
+                return TypeKind::Int;
+            case BinaryOp::Equal:
+            case BinaryOp::NotEqual:
+            case BinaryOp::Less:
+            case BinaryOp::LessEqual:
+            case BinaryOp::Greater:
+            case BinaryOp::GreaterEqual:
+            case BinaryOp::LogicalAnd:
+            case BinaryOp::LogicalOr:
+                return TypeKind::Bool;
+        }
+        return TypeKind::Error;
     }
 
     [[nodiscard]] TypeKind check_binary_expr(const BinaryExpr& binary, int line,
@@ -374,36 +565,7 @@ private:
         if (lhs_type == TypeKind::Error || rhs_type == TypeKind::Error) {
             return TypeKind::Error;
         }
-        if (!is_numeric(lhs_type) || !is_numeric(rhs_type)) {
-            report_error(line, column,
-                         "invalid operand types '" +
-                             std::string(type_name(lhs_type)) + "' and '" +
-                             std::string(type_name(rhs_type)) +
-                             "' for binary '" +
-                             std::string(binary_op_symbol(binary.op)) + "'");
-            return TypeKind::Error;
-        }
-
-        switch (binary.op) {
-            case BinaryOp::Add:
-            case BinaryOp::Sub:
-            case BinaryOp::Mul:
-            case BinaryOp::Div:
-                return (lhs_type == TypeKind::Float ||
-                        rhs_type == TypeKind::Float)
-                           ? TypeKind::Float
-                           : TypeKind::Int;
-            case BinaryOp::Equal:
-            case BinaryOp::NotEqual:
-            case BinaryOp::Less:
-            case BinaryOp::LessEqual:
-            case BinaryOp::Greater:
-            case BinaryOp::GreaterEqual:
-            case BinaryOp::LogicalAnd:
-            case BinaryOp::LogicalOr:
-                return TypeKind::Int;
-        }
-        return TypeKind::Error;
+        return check_binary_result(binary.op, lhs_type, rhs_type, line, column);
     }
 
     [[nodiscard]] TypeKind check_assign_expr(const AssignExpr& assign, int line,
@@ -426,10 +588,21 @@ private:
         if (lhs_type == TypeKind::Error || rhs_type == TypeKind::Error) {
             return TypeKind::Error;
         }
-        if (!is_assignable(lhs_type, rhs_type)) {
+
+        TypeKind assigned_type = rhs_type;
+        if (assign.op != AssignOp::Assign) {
+            const BinaryOp bin_op = compound_assign_binary_op(assign.op);
+            assigned_type =
+                check_binary_result(bin_op, lhs_type, rhs_type, line, column);
+            if (assigned_type == TypeKind::Error) {
+                return TypeKind::Error;
+            }
+        }
+
+        if (!is_assignable(lhs_type, assigned_type)) {
             report_error(line, column,
                          "cannot assign value of type '" +
-                             std::string(type_name(rhs_type)) +
+                             std::string(type_name(assigned_type)) +
                              "' to variable of type '" +
                              std::string(type_name(lhs_type)) + "'");
             return TypeKind::Error;
@@ -440,21 +613,25 @@ private:
     void check_builtin_print_call(const CallExpr& call,
                                   const std::vector<TypeKind>& arg_types,
                                   int line, int column) {
-        if (call.arguments.size() != 1) {
-            report_error(line, column,
-                         "function 'print' expects 1 argument(s), but got " +
-                             std::to_string(call.arguments.size()));
+        if (call.arguments.empty()) {
+            report_error(
+                line, column,
+                "function 'print' expects at least 1 argument(s), but got 0");
             return;
         }
-        if (arg_types[0] != TypeKind::Error && !is_numeric(arg_types[0])) {
-            const int arg_line =
-                call.arguments[0] != nullptr ? call.arguments[0]->line : line;
-            const int arg_column = call.arguments[0] != nullptr
-                                       ? call.arguments[0]->column
-                                       : column;
-            report_error(arg_line, arg_column,
-                         "builtin 'print' expects a numeric argument, got '" +
-                             std::string(type_name(arg_types[0])) + "'");
+        for (std::size_t idx = 0; idx < call.arguments.size(); ++idx) {
+            if (arg_types[idx] != TypeKind::Error &&
+                !is_printable(arg_types[idx])) {
+                const int arg_line = call.arguments[idx] != nullptr
+                                         ? call.arguments[idx]->line
+                                         : line;
+                const int arg_column = call.arguments[idx] != nullptr
+                                           ? call.arguments[idx]->column
+                                           : column;
+                report_error(arg_line, arg_column,
+                             "builtin 'print' cannot print value of type '" +
+                                 std::string(type_name(arg_types[idx])) + "'");
+            }
         }
     }
 
@@ -527,6 +704,7 @@ private:
     const Program& program_;
     SymbolTable symbols_;
     TypeKind current_return_type_{TypeKind::Error};
+    int loop_depth_{0};
     std::vector<Diagnostic> diagnostics_;
     std::unordered_map<const Expr*, TypeKind> expr_types_;
 };
@@ -594,6 +772,12 @@ std::string_view type_name(TypeKind type) noexcept {
             return "int";
         case TypeKind::Float:
             return "float";
+        case TypeKind::Bool:
+            return "bool";
+        case TypeKind::Void:
+            return "void";
+        case TypeKind::String:
+            return "string";
         case TypeKind::Error:
             return "<error>";
     }
@@ -606,6 +790,12 @@ std::optional<TypeKind> parse_type_name(std::string_view name) noexcept {
     }
     if (name == "float") {
         return TypeKind::Float;
+    }
+    if (name == "bool") {
+        return TypeKind::Bool;
+    }
+    if (name == "void") {
+        return TypeKind::Void;
     }
     return std::nullopt;
 }

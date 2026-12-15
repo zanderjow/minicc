@@ -86,8 +86,9 @@ struct AnalyzedProgram {
 
 void test_lexer_tokens_and_operators(TestRunner& runner) {
     const std::string_view source =
-        "struct if else while return int float _id1\n"
-        "+ - * / && || ! = == != < <= > >=\n"
+        "struct if else while for break continue return true false int float "
+        "bool void _id1\n"
+        "+ - * / % ++ -- && || ! = += -= *= /= %= == != < <= > >=\n"
         ", ; ( ) [ ] { } .\n";
 
     minicc::Lexer lexer(source);
@@ -96,22 +97,30 @@ void test_lexer_tokens_and_operators(TestRunner& runner) {
                   __LINE__);
 
     const std::vector<minicc::TokenType> expected = {
-        minicc::TokenType::Struct,   minicc::TokenType::If,
-        minicc::TokenType::Else,     minicc::TokenType::While,
-        minicc::TokenType::Return,   minicc::TokenType::Type,
-        minicc::TokenType::Type,     minicc::TokenType::Id,
-        minicc::TokenType::Plus,     minicc::TokenType::Minus,
-        minicc::TokenType::Star,     minicc::TokenType::Div,
-        minicc::TokenType::And,      minicc::TokenType::Or,
-        minicc::TokenType::Not,      minicc::TokenType::AssignOp,
-        minicc::TokenType::RelOp,    minicc::TokenType::RelOp,
-        minicc::TokenType::RelOp,    minicc::TokenType::RelOp,
-        minicc::TokenType::RelOp,    minicc::TokenType::RelOp,
-        minicc::TokenType::Comma,    minicc::TokenType::Semi,
-        minicc::TokenType::Lp,       minicc::TokenType::Rp,
-        minicc::TokenType::Lb,       minicc::TokenType::Rb,
-        minicc::TokenType::Lc,       minicc::TokenType::Rc,
-        minicc::TokenType::Dot,      minicc::TokenType::Eof,
+        minicc::TokenType::Struct,       minicc::TokenType::If,
+        minicc::TokenType::Else,         minicc::TokenType::While,
+        minicc::TokenType::For,          minicc::TokenType::Break,
+        minicc::TokenType::Continue,     minicc::TokenType::Return,
+        minicc::TokenType::True,         minicc::TokenType::False,
+        minicc::TokenType::Type,         minicc::TokenType::Type,
+        minicc::TokenType::Type,         minicc::TokenType::Type,
+        minicc::TokenType::Id,           minicc::TokenType::Plus,
+        minicc::TokenType::Minus,        minicc::TokenType::Star,
+        minicc::TokenType::Div,          minicc::TokenType::Mod,
+        minicc::TokenType::PlusPlus,     minicc::TokenType::MinusMinus,
+        minicc::TokenType::And,          minicc::TokenType::Or,
+        minicc::TokenType::Not,          minicc::TokenType::AssignOp,
+        minicc::TokenType::PlusAssign,   minicc::TokenType::MinusAssign,
+        minicc::TokenType::StarAssign,   minicc::TokenType::DivAssign,
+        minicc::TokenType::ModAssign,    minicc::TokenType::Equal,
+        minicc::TokenType::NotEqual,     minicc::TokenType::Less,
+        minicc::TokenType::LessEqual,    minicc::TokenType::Greater,
+        minicc::TokenType::GreaterEqual, minicc::TokenType::Comma,
+        minicc::TokenType::Semi,         minicc::TokenType::Lp,
+        minicc::TokenType::Rp,           minicc::TokenType::Lb,
+        minicc::TokenType::Rb,           minicc::TokenType::Lc,
+        minicc::TokenType::Rc,           minicc::TokenType::Dot,
+        minicc::TokenType::Eof,
     };
 
     runner.expect(res.tokens.size() == expected.size(),
@@ -122,6 +131,28 @@ void test_lexer_tokens_and_operators(TestRunner& runner) {
                           "token type mismatch at index " + std::to_string(idx),
                           __LINE__);
         }
+    }
+}
+
+void test_lexer_string_literals(TestRunner& runner) {
+    const std::string_view source =
+        R"("hello" "line1\nline2\t\\\"" "a\rb\0c" "")";
+    minicc::Lexer lexer(source);
+    const minicc::LexResult res = lexer.tokenize();
+    runner.expect(res.ok(), "valid string literals should lex cleanly",
+                  __LINE__);
+    runner.expect(res.tokens.size() == 5, "expected 4 strings + EOF", __LINE__);
+    if (res.tokens.size() == 5) {
+        runner.expect(res.tokens[0].type == minicc::TokenType::String &&
+                          res.tokens[0].string_value == "hello",
+                      "plain string literal mismatch", __LINE__);
+        runner.expect(res.tokens[1].string_value == "line1\nline2\t\\\"",
+                      "escaped string literal mismatch", __LINE__);
+        const std::string expected_nul("a\rb\0c", 5);
+        runner.expect(res.tokens[2].string_value == expected_nul,
+                      "CR and NUL escape mismatch", __LINE__);
+        runner.expect(res.tokens[3].string_value == "",
+                      "empty string literal mismatch", __LINE__);
     }
 }
 
@@ -426,6 +457,85 @@ void test_parser_declarations_and_mixed_blocks(TestRunner& runner) {
     }
 }
 
+void test_parser_phase41_constructs(TestRunner& runner) {
+    const std::string_view source =
+        "void show() {\n"
+        "    int x = 1;\n"
+        "    x += x *= 2 % 3;\n"
+        "    int y = -x++ + ++x;\n"
+        "    for (int i = 0; i < 5; i++) {\n"
+        "        if (i == 2) continue;\n"
+        "        if (i == 4) break;\n"
+        "    }\n"
+        "    print(\"v=\", y, true, false);\n"
+        "    return;\n"
+        "}\n";
+    const minicc::ParseResult parsed = parse_source(source, runner, __LINE__);
+    runner.expect(parsed.ok(), "Phase 4.1 constructs should parse cleanly",
+                  __LINE__);
+
+    const std::string_view expected =
+        "Program\n"
+        "  FunctionDecl void show() (line 1)\n"
+        "    BlockStmt (line 1)\n"
+        "      VarDecl int x (line 2)\n"
+        "        LiteralExpr 1 (line 2)\n"
+        "      ExprStmt (line 3)\n"
+        "        AssignExpr += (line 3)\n"
+        "          VarExpr x (line 3)\n"
+        "          AssignExpr *= (line 3)\n"
+        "            VarExpr x (line 3)\n"
+        "            BinaryExpr % (line 3)\n"
+        "              LiteralExpr 2 (line 3)\n"
+        "              LiteralExpr 3 (line 3)\n"
+        "      VarDecl int y (line 4)\n"
+        "        BinaryExpr + (line 4)\n"
+        "          UnaryExpr - (line 4)\n"
+        "            UnaryExpr post++ (line 4)\n"
+        "              VarExpr x (line 4)\n"
+        "          UnaryExpr pre++ (line 4)\n"
+        "            VarExpr x (line 4)\n"
+        "      ForStmt (line 5)\n"
+        "        Init\n"
+        "          VarDecl int i (line 5)\n"
+        "            LiteralExpr 0 (line 5)\n"
+        "        Condition\n"
+        "          BinaryExpr < (line 5)\n"
+        "            VarExpr i (line 5)\n"
+        "            LiteralExpr 5 (line 5)\n"
+        "        Step\n"
+        "          UnaryExpr post++ (line 5)\n"
+        "            VarExpr i (line 5)\n"
+        "        Body\n"
+        "          BlockStmt (line 5)\n"
+        "            IfStmt (line 6)\n"
+        "              Condition\n"
+        "                BinaryExpr == (line 6)\n"
+        "                  VarExpr i (line 6)\n"
+        "                  LiteralExpr 2 (line 6)\n"
+        "              Then\n"
+        "                ContinueStmt (line 6)\n"
+        "            IfStmt (line 7)\n"
+        "              Condition\n"
+        "                BinaryExpr == (line 7)\n"
+        "                  VarExpr i (line 7)\n"
+        "                  LiteralExpr 4 (line 7)\n"
+        "              Then\n"
+        "                BreakStmt (line 7)\n"
+        "      ExprStmt (line 9)\n"
+        "        CallExpr print (line 9)\n"
+        "          LiteralExpr \"v=\" (line 9)\n"
+        "          VarExpr y (line 9)\n"
+        "          LiteralExpr true (line 9)\n"
+        "          LiteralExpr false (line 9)\n"
+        "      ReturnStmt (line 10)\n";
+
+    if (parsed.ok()) {
+        runner.expect_eq_str(minicc::format_ast(*parsed.program), expected,
+                             "Phase 4.1 AST", __LINE__);
+    }
+}
+
 void test_lexical_errors(TestRunner& runner) {
     const std::vector<std::string_view> bad_inputs = {
         "int main() { @ }",
@@ -436,6 +546,9 @@ void test_lexical_errors(TestRunner& runner) {
         "int a = 0x;",
         "float f = 1e+;",
         "int big = 99999999999999999999999999999;",
+        "\"unterminated string",
+        "\"bare\nnewline\"",
+        "\"bad\\qescape\"",
     };
 
     for (const std::string_view input : bad_inputs) {
@@ -547,14 +660,14 @@ void test_sema_type_inference_and_widening(TestRunner& runner) {
 
     const auto& cmp_decl = std::get<minicc::VarDecl>(body.statements[4]->node);
     runner.expect(analyzed.sema.type_of(cmp_decl.initializer.get()) ==
-                      minicc::TypeKind::Int,
-                  "float == int should infer Int", __LINE__);
+                      minicc::TypeKind::Bool,
+                  "float == int should infer Bool", __LINE__);
 
     const auto& logic_decl =
         std::get<minicc::VarDecl>(body.statements[5]->node);
     runner.expect(analyzed.sema.type_of(logic_decl.initializer.get()) ==
-                      minicc::TypeKind::Int,
-                  "logical ops on float/int should infer Int", __LINE__);
+                      minicc::TypeKind::Bool,
+                  "logical ops on float/int should infer Bool", __LINE__);
 
     const auto& neg_f_decl =
         std::get<minicc::VarDecl>(body.statements[6]->node);
@@ -788,18 +901,21 @@ void test_sema_builtin_print(TestRunner& runner) {
         "int main() {\n"
         "    int r1 = print(42);\n"
         "    int r2 = print(3.5);\n"
+        "    print(\"label:\", true, false, 1, 2.5);\n"
         "    return r1 + r2;\n"
         "}\n";
     const AnalyzedProgram valid = analyze_source(valid_source, runner, __LINE__);
-    runner.expect(valid.sema.ok(),
-                  "builtin print should accept int and float and return int",
-                  __LINE__);
+    runner.expect(
+        valid.sema.ok(),
+        "builtin print should accept 1+ scalar/string args and return int",
+        __LINE__);
 
     const std::string_view invalid_source =
+        "void nop() {}\n"
         "int print(int x) { return x; }\n"
         "int main() {\n"
         "    print();\n"
-        "    print(1, 2);\n"
+        "    print(nop());\n"
         "    return 0;\n"
         "}\n";
     const AnalyzedProgram invalid =
@@ -811,12 +927,156 @@ void test_sema_builtin_print(TestRunner& runner) {
                   "should reject redefining builtin print", __LINE__);
     runner.expect(has_diagnostic_containing(
                       invalid.sema.diagnostics,
-                      "function 'print' expects 1 argument(s), but got 0"),
+                      "function 'print' expects at least 1 argument(s), but "
+                      "got 0"),
                   "should reject print with 0 args", __LINE__);
     runner.expect(has_diagnostic_containing(
                       invalid.sema.diagnostics,
-                      "function 'print' expects 1 argument(s), but got 2"),
-                  "should reject print with 2 args", __LINE__);
+                      "builtin 'print' cannot print value of type 'void'"),
+                  "should reject printing void", __LINE__);
+}
+
+void test_sema_phase41_rules(TestRunner& runner) {
+    {
+        const std::string_view valid_src =
+            "void log_val(int x) {\n"
+            "    if (x < 0) return;\n"
+            "    print(\"x =\", x);\n"
+            "}\n"
+            "bool is_even(int n) { return n % 2 == 0; }\n"
+            "int main() {\n"
+            "    bool flag = 3.5;\n"
+            "    int n = flag + true;\n"
+            "    float f = flag;\n"
+            "    n += 5;\n"
+            "    n %= 4;\n"
+            "    f += 1;\n"
+            "    ++n;\n"
+            "    n--;\n"
+            "    ++f;\n"
+            "    f--;\n"
+            "    for (int i = 0, j = 10; i < j; i++) {\n"
+            "        if (i % 2 == 0) continue;\n"
+            "        if (i > 7) break;\n"
+            "        log_val(i);\n"
+            "    }\n"
+            "    for (log_val(n); ; log_val(n)) break;\n"
+            "    return is_even(n);\n"
+            "}\n";
+        const AnalyzedProgram analyzed =
+            analyze_source(valid_src, runner, __LINE__);
+        runner.expect(analyzed.sema.ok(),
+                      "valid Phase 4.1 program should pass sema", __LINE__);
+    }
+
+    {
+        const std::string_view invalid_src =
+            "void v_global;\n"
+            "void bad_fn(void p) {\n"
+            "    return 1;\n"
+            "}\n"
+            "int main() {\n"
+            "    void v_local;\n"
+            "    int a = 1;\n"
+            "    float f = 1.5;\n"
+            "    bool b = true;\n"
+            "    int m1 = f % 2;\n"
+            "    int m2 = a % 2.0;\n"
+            "    a += 1.5;\n"
+            "    f %= 2;\n"
+            "    ++b;\n"
+            "    b--;\n"
+            "    ++(a + 1);\n"
+            "    int from_void = bad_fn(1);\n"
+            "    if (bad_fn(1)) {}\n"
+            "    int from_str = \"hi\";\n"
+            "    int str_add = \"hi\" + 1;\n"
+            "    for (int scoped = 0; scoped < 1; scoped++) {}\n"
+            "    int leak = scoped;\n"
+            "    break;\n"
+            "    continue;\n"
+            "    return 0;\n"
+            "}\n";
+        const AnalyzedProgram analyzed =
+            analyze_source(invalid_src, runner, __LINE__);
+        runner.expect(!analyzed.sema.ok(),
+                      "invalid Phase 4.1 constructs should fail sema",
+                      __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "cannot declare variable 'v_global' with type 'void'"),
+                      "should reject global void variable", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "parameter 'p' cannot have type 'void'"),
+                      "should reject void parameter", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "void function should not return a value"),
+                      "should reject return expr in void function", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "cannot declare variable 'v_local' with type 'void'"),
+                      "should reject local void variable", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "invalid operand types 'float' and 'int' for binary "
+                          "'%'"),
+                      "should reject float % int", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "invalid operand types 'int' and 'float' for binary "
+                          "'%'"),
+                      "should reject int % float", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "cannot assign value of type 'float' to variable of "
+                          "type 'int'"),
+                      "should reject int += float narrowing", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "invalid operand type 'bool' for unary 'pre++'"),
+                      "should reject ++bool", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "invalid operand type 'bool' for unary 'post--'"),
+                      "should reject bool--", __LINE__);
+        runner.expect(has_diagnostic_containing(analyzed.sema.diagnostics,
+                                                "expression is not assignable"),
+                      "should reject ++ on non-lvalue", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "cannot initialize variable 'from_void' of type 'int' "
+                          "with value of type 'void'"),
+                      "should reject using void return as value", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "condition must have numeric or bool type, got 'void'"),
+                      "should reject void in condition", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "cannot initialize variable 'from_str' of type 'int' "
+                          "with value of type 'string'"),
+                      "should reject assigning string to int", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "invalid operand types 'string' and 'int' for binary "
+                          "'+'"),
+                      "should reject arithmetic on string", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "use of undeclared identifier 'scoped'"),
+                      "for-init variable should not leak out of for scope",
+                      __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "break statement not within a loop"),
+                      "should reject break outside loop", __LINE__);
+        runner.expect(has_diagnostic_containing(
+                          analyzed.sema.diagnostics,
+                          "continue statement not within a loop"),
+                      "should reject continue outside loop", __LINE__);
+    }
 }
 
 struct ExecutedProgram {
@@ -1137,10 +1397,142 @@ void test_interpreter_runtime_errors(TestRunner& runner) {
             }
         }
     }
+
+    {
+        const std::string_view mod_zero = "int main() { return 10 % 0; }\n";
+        const ExecutedProgram exec =
+            execute_source(mod_zero, runner, __LINE__);
+        runner.expect(!exec.run.ok(), "int mod by zero should fail", __LINE__);
+        runner.expect(
+            has_diagnostic_containing(exec.run.diagnostics, "division by zero"),
+            "should report division by zero for modulo", __LINE__);
+    }
+
+    {
+        const std::string_view mod_overflow =
+            "int main() {\n"
+            "    int min_v = -9223372036854775807 - 1;\n"
+            "    return min_v % -1;\n"
+            "}\n";
+        const ExecutedProgram exec =
+            execute_source(mod_overflow, runner, __LINE__);
+        runner.expect(!exec.run.ok(), "INT64_MIN % -1 should overflow",
+                      __LINE__);
+        runner.expect(
+            has_diagnostic_containing(exec.run.diagnostics, "integer overflow"),
+            "should report integer overflow for INT64_MIN % -1", __LINE__);
+    }
+
+    {
+        const std::string_view inc_overflow =
+            "int main() {\n"
+            "    int max_v = 9223372036854775807;\n"
+            "    ++max_v;\n"
+            "    return 0;\n"
+            "}\n";
+        const ExecutedProgram exec =
+            execute_source(inc_overflow, runner, __LINE__);
+        runner.expect(!exec.run.ok(), "INT64_MAX++ should overflow", __LINE__);
+        runner.expect(
+            has_diagnostic_containing(exec.run.diagnostics, "integer overflow"),
+            "should report integer overflow for ++INT64_MAX", __LINE__);
+    }
+}
+
+void test_interpreter_phase41_features(TestRunner& runner) {
+    const std::string_view source =
+        "void announce(int n, bool ok) {\n"
+        "    if (n < 0) return;\n"
+        "    print(\"n =\", n, \"ok =\", ok);\n"
+        "}\n"
+        "int main() {\n"
+        "    int x = 10;\n"
+        "    x += 5;\n"
+        "    x -= 3;\n"
+        "    x *= 2;\n"
+        "    x /= 4;\n"
+        "    x %= 4;\n"
+        "    int post = x++;\n"
+        "    int pre = ++x;\n"
+        "    int post_dec = x--;\n"
+        "    int pre_dec = --x;\n"
+        "    float fx = 1.5;\n"
+        "    fx += 2;\n"
+        "    float f_post = fx++;\n"
+        "    float f_pre = --fx;\n"
+        "    int sum = 0;\n"
+        "    for (int i = 1; i <= 10; i++) {\n"
+        "        if (i % 2 == 0) continue;\n"
+        "        if (i > 7) break;\n"
+        "        int shadow = i;\n"
+        "        {\n"
+        "            int i = shadow * 10;\n"
+        "            sum += i;\n"
+        "        }\n"
+        "        sum += i;\n"
+        "    }\n"
+        "    bool b1 = true;\n"
+        "    bool b2 = 0.0;\n"
+        "    bool b3 = -2.5;\n"
+        "    announce(-1, false);\n"
+        "    announce(sum, b1 && !b2 && b3);\n"
+        "    print(\"ops:\", post, pre, post_dec, pre_dec, f_post, f_pre);\n"
+        "    return sum + b1 + b3;\n"
+        "}\n";
+
+    const ExecutedProgram exec = execute_source(source, runner, __LINE__);
+    runner.expect(exec.run.ok(), "Phase 4.1 execution should succeed",
+                  __LINE__);
+    // odd i in [1..7]: 1,3,5,7 -> sum of (10*i + i) = 11 * 16 = 176
+    // b1 = true (1), b3 = true (1) -> return 178
+    runner.expect(exec.run.return_value.has_value() &&
+                      exec.run.return_value->is_int() &&
+                      exec.run.return_value->as_int() == 178,
+                  "main should return 178", __LINE__);
+    // x starts 10 -> +5=15 -> -3=12 -> *2=24 -> /4=6 -> %4=2
+    // post=2 (x=3), pre=4 (x=4), post_dec=4 (x=3), pre_dec=2 (x=2)
+    // fx starts 1.5 -> +2=3.5 -> f_post=3.5 (fx=4.5) -> f_pre=3.5 (fx=3.5)
+    runner.expect_eq_str(exec.output,
+                         "n = 176 ok = true\n"
+                         "ops: 2 4 4 2 3.5 3.5\n",
+                         "Phase 4.1 print output", __LINE__);
+}
+
+void test_interpreter_for_empty_clauses_and_while_break_continue(
+    TestRunner& runner) {
+    const std::string_view source =
+        "int main() {\n"
+        "    int i = 0;\n"
+        "    int total = 0;\n"
+        "    for (;;) {\n"
+        "        i++;\n"
+        "        if (i == 3) continue;\n"
+        "        if (i > 5) break;\n"
+        "        total += i;\n"
+        "    }\n"
+        "    int w = 0;\n"
+        "    while (w < 10) {\n"
+        "        w++;\n"
+        "        if (w % 2 == 1) continue;\n"
+        "        total += w;\n"
+        "        if (w == 6) break;\n"
+        "    }\n"
+        "    return total;\n"
+        "}\n";
+
+    const ExecutedProgram exec = execute_source(source, runner, __LINE__);
+    runner.expect(exec.run.ok(),
+                  "empty for clauses and while break/continue should run",
+                  __LINE__);
+    // for: 1 + 2 + 4 + 5 = 12; while: 2 + 4 + 6 = 12; total = 24
+    runner.expect(exec.run.return_value.has_value() &&
+                      exec.run.return_value->as_int() == 24,
+                  "total should be 24", __LINE__);
 }
 
 void run_lexer_suite(TestRunner& runner) {
     test_lexer_tokens_and_operators(runner);
+    test_lexer_string_literals(runner);
     test_lexer_numbers_comments_and_whitespace(runner);
 }
 
@@ -1151,6 +1543,7 @@ void run_parser_suite(TestRunner& runner) {
     test_parser_float_and_calls(runner);
     test_parser_control_flow_and_dangling_else(runner);
     test_parser_declarations_and_mixed_blocks(runner);
+    test_parser_phase41_constructs(runner);
 }
 
 void run_sema_suite(TestRunner& runner) {
@@ -1161,6 +1554,7 @@ void run_sema_suite(TestRunner& runner) {
     test_sema_duplicate_function_preserves_first_signature(runner);
     test_sema_type_and_lvalue_errors(runner);
     test_sema_builtin_print(runner);
+    test_sema_phase41_rules(runner);
 }
 
 void run_interpreter_suite(TestRunner& runner) {
@@ -1169,6 +1563,8 @@ void run_interpreter_suite(TestRunner& runner) {
     test_interpreter_scoping_shadowing_and_globals(runner);
     test_interpreter_recursion_and_frame_isolation(runner);
     test_interpreter_main_implicit_return_and_float_format(runner);
+    test_interpreter_phase41_features(runner);
+    test_interpreter_for_empty_clauses_and_while_break_continue(runner);
     test_interpreter_runtime_errors(runner);
 }
 

@@ -1,10 +1,10 @@
 # minicc 项目总览与演进路线图
 
-本文档用于记录 `minicc` 在完成现代 C++20 架构重构与 Phase 3 工程收尾（v0.1.0）后的现状总览，以及后续演进规划清单。
+本文档用于记录 `minicc` 在完成语言核心特性扩展（v0.2.0）后的现状总览，以及下一阶段向**字节码编译器与栈式虚拟机（v0.3.0）**演进的规划清单。
 
 ---
 
-## 一、当前目录结构（v0.1.0）
+## 一、当前目录结构（v0.2.0）
 
 ```text
 minicc/
@@ -14,7 +14,8 @@ minicc/
 ├── ROADMAP.md                         # 本文档
 ├── examples/
 │   ├── fibonacci.c                    # 递归斐波那契示例
-│   └── mixed_math.c                   # 混合 int/float 计算与控制流示例
+│   ├── mixed_math.c                   # 混合 int/float 计算与控制流示例
+│   └── primes.c                       # Phase 4.1 综合示例（for/break/continue/%/++/bool/void/多参 print）
 ├── include/minicc/
 │   ├── detail/
 │   │   └── utils.h                    # 内部共享工具（Overloaded、TransparentStringHash）
@@ -39,10 +40,10 @@ minicc/
 ```
 
 ### 当前能力边界
-- **词法层（覆盖经典 C-- 约 80%+）**：已支持关键字（`struct`、`if`、`else`、`while`、`return`）、类型（`int`、`float`）、标识符、十/八/十六进制整数、浮点数（含科学计数法）、算术/逻辑/关系/赋值运算符、界符与 `//`、`/* */` 注释。
-- **语法与 AST 层（Phase 1 完成）**：已升级为递归下降 + Pratt 解析器，产出强类型 AST（`Program`、`FunctionDecl`、`VarDecl`、`ParamDecl`、`BlockStmt`、`IfStmt`、`WhileStmt`、`ReturnStmt`、`ExprStmt`、`LiteralExpr`、`VarExpr`、`UnaryExpr`、`BinaryExpr`、`AssignExpr`、`CallExpr`），支持完整运算符优先级与结合性、悬空 `else`、嵌套块、形参/实参、逗号多变量声明、块内声明语句混排及语法错误恢复；已移除历史 CST 兼容模块（`syntax_tree`）。
-- **语义分析层（Phase 2 完成）**：已补充全链路 1-based 列号追踪与 `at line L, col C` 统一诊断格式；实现 `SymbolTable`（全局/函数/块级三层作用域，形参与函数体顶层共享作用域、内层块支持遮蔽）与两遍 `SemanticAnalyzer`（函数签名预注册支持直接递归、相互递归与前向调用，重复函数保留首次签名不覆盖，预注册内置函数 `print`）；支持 `int`/`float` 算术提升与 `int → float` 隐式宽化、禁止 `float → int` 隐式窄化、标准 C 数值条件/逻辑语义、左值检查、调用参数/返回类型校验与 `Error` 占位类型错误恢复；CLI 默认接入完整前端流水线并支持 `--check` 模式。
-- **解释执行层与工程收尾（Phase 3 完成）**：已实现树遍历解释器 `Interpreter`（`Value` 强类型值封装、全局与独立调用栈帧词法作用域、RAII 作用域守卫、基于显式 `ControlFlow` 的无异常控制流传递），支持算术/关系/短路逻辑运算、整数溢出与整/浮点除零检测、函数递归与相互递归、`return` 语句精确行列号错误定位、内置 `print(x)`（通过 `std::ostream*` 注入，与 `std::cout` 解耦）、`main()` C99 隐式返回 `0` 及调用深度/执行步数保护；CLI 统一将所有阶段诊断输出至 `stderr`，并支持 `--tokens`、`--ast`、`--check`、`--run` 与 `--print-result`。
+- **词法层**：已支持关键字（`struct`、`if`、`else`、`while`、`for`、`break`、`continue`、`return`、`true`、`false`）、类型（`int`、`float`、`bool`、`void`）、标识符、十/八/十六进制整数、浮点数（含科学计数法）、只读字符串字面量（支持 `\n`/`\t`/`\r`/`\\`/`\"`/`\0` 转义及未闭合/裸换行/非法转义检查）、算术/`%`/前后缀 `++`/`--`/复合赋值（`+=` `-=` `*=` `/=` `%=`）/逻辑/6 个细化关系运算符（`Equal`/`NotEqual`/`Less`/`LessEqual`/`Greater`/`GreaterEqual`）、界符与 `//`、`/* */` 注释。
+- **语法与 AST 层（Phase 1 + 4.1 完成）**：递归下降 + Pratt 解析器，产出强类型 AST（含 `ForStmt`、`BreakStmt`、`ContinueStmt`、复合赋值 `AssignExpr`、前/后缀 `UnaryExpr`、`bool`/`string` 字面量等），支持完整运算符优先级与结合性（后缀 `++`/`--` 高于前缀一元，复合赋值与 `=` 同级右结合）、悬空 `else`、嵌套块、形参/实参、逗号多变量声明、块内声明语句混排及语法错误恢复。
+- **语义分析层（Phase 2 + 4.1 完成）**：全链路 1-based 列号追踪与 `at line L, col C` 统一诊断格式；`SymbolTable` 支持全局/函数/块级/`for` 语句独立词法作用域与遮蔽；两遍 `SemanticAnalyzer` 预注册函数签名与内置多参 `print(...)`；支持 `bool → int → float` 隐式宽化、目标 `bool` 真值转换、禁止 `float → int` 隐式窄化、`void` 仅作返回类型与无值约束、`%` 仅整型、`++`/`--` 仅数值左值、循环深度校验与 `Error` 占位类型防级联误报。
+- **解释执行层与工程收尾（Phase 3 + 4.1 完成）**：树遍历解释器 `Interpreter`（`Value` 支持 `void`/`int`/`float`/`bool`/`string`，`ControlFlow` 支持 `Normal`/`Return`/`Break`/`Continue`/`Error`），支持 `for`（含 `continue` 先执行 `step`）、算术/取模/复合赋值/自增自减/关系/短路逻辑运算、整数溢出（含 `INT64_MIN % -1` 与 `++`/`--`）与除零检测、函数递归与相互递归、`void` 函数隐式正常返回、多参 `print(...)`（空格分隔、末尾换行，通过 `std::ostream*` 注入）、`main()` C99 隐式返回 `0` 及调用深度/执行步数保护。
 
 ### 常用构建与验证命令
 ```bash
@@ -104,14 +105,32 @@ ctest --test-dir out/build/debug --output-on-failure
   - 扩展 CLI 参数：`--tokens`、`--ast`/`--dump-ast`、`--check`、`--run` 与 `--print-result`，统一所有诊断输出至 `stderr`。
   - 项目正式更名为 `minicc`（v0.1.0），移除遗留 `syntax_tree` 模块，抽取公共工具头 `include/minicc/detail/utils.h`，补齐 `README.md` 与 `examples/` 示例。
 
-### Phase 4：语言特性与架构进阶（按需扩展）
-在最小闭环（词法 → AST → 语义 → 解释器）跑通后，可按兴趣继续扩展：
+### Phase 4（v0.2.0）：实用运算符、控制流、基础类型与只读字符串/多参 `print`（已完成）
+- [x] `TokenType` 细化：将 `RelOp` 拆分为 `Equal`/`NotEqual`/`Less`/`LessEqual`/`Greater`/`GreaterEqual`。
+- [x] 运算符增强：`%` 取模（仅整型，含除零与 `INT64_MIN % -1` 溢出检查）、复合赋值（`+=` `-=` `*=` `/=` `%=`）、前/后缀 `++`/`--`（仅 `int`/`float` 左值，含 64 位溢出检查）。
+- [x] 控制流扩展：`for (init; cond; step) stmt`（独立词法作用域、`continue` 先执行 `step`）、`break;` 与 `continue;`（语义循环深度检查 + 运行时 `ControlFlow` 捕获）。
+- [x] 基础类型与输出：`void`（仅作返回类型、支持 `return;` 与末尾自动返回）、`bool`（`true`/`false`、`bool → int → float` 宽化与目标 `bool` 真值转换）、只读字符串字面量 `"..."`（含常见转义与词法错误检查）与多参数内置 `print(...)`。
+- [x] 补齐 5 组 CTest 单元测试与综合示例 `examples/primes.c`，定版为 **v0.2.0**。
 
-- [ ] **词法与语法增强**：
-  - 常用补充：`%` 取模、`for` / `break` / `continue`、`void`、`bool`（`true`/`false`）、`++`/`--`、复合赋值（`+=` 等）、字符 `'a'` 与字符串 `"..."` 字面量。
-  - `TokenType` 细化：将 `RelOp` 拆分为 `Equal`/`NotEqual`/`Less`/`LessEqual`/`Greater`/`GreaterEqual`。
-- [ ] **复合数据类型**：一维/多维数组（`[]`）与结构体（`struct` + `.` 成员访问）。
-- [ ] **进阶后端方向**：三地址码 IR（TAC）、基础优化（常量折叠、死代码消除）或简易字节码虚拟机（Bytecode VM）。
+### Phase 5（v0.3.0）：字节码编译器与栈式虚拟机（下一阶段目标）
+在现有前端（`Lexer → Parser → Sema`）之后新增字节码后端，形成**树遍历解释器 + 字节码虚拟机**双执行引擎架构：
+
+- [ ] **字节码指令集与反汇编器**（建议新增 `include/minicc/bytecode.h` / `src/bytecode.cpp`）
+  - 设计紧凑指令集（常量池加载、全局/局部槽位读写、算术/取模/比较/逻辑/类型转换、无条件与条件跳转、函数调用、多参 `print` 与返回），携带指令源码行/列信息与 `disassemble()` 格式化输出。
+- [ ] **AST → 字节码编译器**（建议新增 `include/minicc/compiler.h` / `src/compiler.cpp`）
+  - 编译期完成局部变量栈槽位（`slot`）分配与作用域生命周期管理，消除运行时哈希表变量查找。
+  - 实现短路逻辑（`&&`/`||`）、`if`/`else`、`while`/`for`（含 `break`/`continue` 跳转回填）与全局初始化入口编译。
+- [ ] **栈式虚拟机（Stack VM）**（建议新增 `include/minicc/vm.h` / `src/vm.cpp`）
+  - 复用 `Value`、`InterpreterOptions`（输出流注入、调用栈深度、最大指令步数）与 `RunResult`。
+  - 完整对齐解释器运行时语义（除零、64 位整数溢出、`main()` 隐式返回 `0`、普通非 `void` 函数缺少 `return` 检测等）。
+- [ ] **CLI 与差分测试**：
+  - CLI 新增 `--disasm`（打印字节码反汇编）与 `--vm`（用字节码虚拟机执行，兼容 `--print-result`）。
+  - 新增第 6 组 CTest `minicc_vm`，对覆盖全部特性的测试程序执行 **Interpreter vs VM 差分对拍测试**（输出、返回值、错误类型一致）。
+
+### 后续可选方向（按需探索）
+- [ ] 字符字面量 `'a'`、一维/多维数组（`[]`）与结构体（`struct` + `.` 成员访问）。
+- [ ] 三地址码 IR（TAC）与基础优化（常量折叠、死代码消除）。
+- [ ] Clang 风格源码行高亮报错与交互式 REPL。
 
 ---
 

@@ -49,6 +49,9 @@ void format_expr(const Expr& expr, std::size_t depth, std::string& out) {
                 if (const auto* int_val = std::get_if<std::int64_t>(&lit.value);
                     int_val != nullptr) {
                     out.append(std::to_string(*int_val));
+                } else if (const auto* bool_val = std::get_if<bool>(&lit.value);
+                           bool_val != nullptr) {
+                    out.append(*bool_val ? "true" : "false");
                 } else {
                     out.append(lit.raw_lexeme);
                 }
@@ -84,6 +87,10 @@ void format_expr(const Expr& expr, std::size_t depth, std::string& out) {
             [&](const AssignExpr& assign) {
                 append_indent(out, depth);
                 out.append("AssignExpr");
+                if (assign.op != AssignOp::Assign) {
+                    out.push_back(' ');
+                    out.append(assign_op_symbol(assign.op));
+                }
                 append_line_suffix(out, line);
                 if (assign.target != nullptr) {
                     format_expr(*assign.target, depth + 1, out);
@@ -156,6 +163,45 @@ void format_stmt(const Stmt& stmt, std::size_t depth, std::string& out) {
                     format_stmt(*while_stmt.body, depth + 2, out);
                 }
             },
+            [&](const ForStmt& for_stmt) {
+                append_indent(out, depth);
+                out.append("ForStmt");
+                append_line_suffix(out, line);
+                if (!for_stmt.init.empty()) {
+                    append_indent(out, depth + 1);
+                    out.append("Init\n");
+                    for (const auto& init_stmt : for_stmt.init) {
+                        if (init_stmt != nullptr) {
+                            format_stmt(*init_stmt, depth + 2, out);
+                        }
+                    }
+                }
+                if (for_stmt.condition != nullptr) {
+                    append_indent(out, depth + 1);
+                    out.append("Condition\n");
+                    format_expr(*for_stmt.condition, depth + 2, out);
+                }
+                if (for_stmt.step != nullptr) {
+                    append_indent(out, depth + 1);
+                    out.append("Step\n");
+                    format_expr(*for_stmt.step, depth + 2, out);
+                }
+                if (for_stmt.body != nullptr) {
+                    append_indent(out, depth + 1);
+                    out.append("Body\n");
+                    format_stmt(*for_stmt.body, depth + 2, out);
+                }
+            },
+            [&](const BreakStmt&) {
+                append_indent(out, depth);
+                out.append("BreakStmt");
+                append_line_suffix(out, line);
+            },
+            [&](const ContinueStmt&) {
+                append_indent(out, depth);
+                out.append("ContinueStmt");
+                append_line_suffix(out, line);
+            },
             [&](const ReturnStmt& ret) {
                 append_indent(out, depth);
                 out.append("ReturnStmt");
@@ -220,6 +266,14 @@ std::string_view unary_op_symbol(UnaryOp op) noexcept {
             return "-";
         case UnaryOp::LogicalNot:
             return "!";
+        case UnaryOp::PreIncrement:
+            return "pre++";
+        case UnaryOp::PreDecrement:
+            return "pre--";
+        case UnaryOp::PostIncrement:
+            return "post++";
+        case UnaryOp::PostDecrement:
+            return "post--";
     }
     return "?";
 }
@@ -234,6 +288,8 @@ std::string_view binary_op_symbol(BinaryOp op) noexcept {
             return "*";
         case BinaryOp::Div:
             return "/";
+        case BinaryOp::Mod:
+            return "%";
         case BinaryOp::Equal:
             return "==";
         case BinaryOp::NotEqual:
@@ -250,6 +306,24 @@ std::string_view binary_op_symbol(BinaryOp op) noexcept {
             return "&&";
         case BinaryOp::LogicalOr:
             return "||";
+    }
+    return "?";
+}
+
+std::string_view assign_op_symbol(AssignOp op) noexcept {
+    switch (op) {
+        case AssignOp::Assign:
+            return "=";
+        case AssignOp::AddAssign:
+            return "+=";
+        case AssignOp::SubAssign:
+            return "-=";
+        case AssignOp::MulAssign:
+            return "*=";
+        case AssignOp::DivAssign:
+            return "/=";
+        case AssignOp::ModAssign:
+            return "%=";
     }
     return "?";
 }

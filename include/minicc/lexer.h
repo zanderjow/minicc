@@ -41,6 +41,8 @@ private:
     [[nodiscard]] bool consume_exponent(int token_line, int token_column,
                                         LexResult& result);
     void scan_slash_or_comment(LexResult& result);
+    void scan_string_literal(LexResult& result);
+    void scan_arithmetic_operator(LexResult& result);
     void scan_logical_operator(char expected, TokenType type, LexResult& result);
     void scan_relational_or_assign(LexResult& result);
     void scan_delimiter(LexResult& result);

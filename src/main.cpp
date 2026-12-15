@@ -217,7 +217,8 @@ int main(int argc, char* argv[]) {
             print_diagnostics(run_result.diagnostics, std::cerr);
             return 1;
         }
-        if (options->print_result && run_result.return_value.has_value()) {
+        if (options->print_result && run_result.return_value.has_value() &&
+            !run_result.return_value->is_void()) {
             std::cout << minicc::format_value(*run_result.return_value) << '\n';
         }
     }

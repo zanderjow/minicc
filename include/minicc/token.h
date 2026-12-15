@@ -13,23 +13,42 @@ enum class TokenType : std::uint8_t {
     If,
     Else,
     While,
+    For,
+    Break,
+    Continue,
     Return,
+    True,
+    False,
 
     Type,
     Id,
 
     Int,
     Float,
+    String,
 
     Plus,
     Minus,
     Star,
     Div,
+    Mod,
+    PlusPlus,
+    MinusMinus,
     And,
     Or,
     Not,
     AssignOp,
-    RelOp,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    DivAssign,
+    ModAssign,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
 
     Comma,
     Semi,
@@ -50,6 +69,7 @@ struct Token {
     int line{0};
     int column{0};
     std::optional<std::int64_t> int_value;
+    std::optional<std::string> string_value;
 };
 
 [[nodiscard]] std::string_view token_type_name(TokenType type) noexcept;

@@ -65,9 +65,16 @@ keyword_map() {
         {"if", TokenType::If},
         {"else", TokenType::Else},
         {"while", TokenType::While},
+        {"for", TokenType::For},
+        {"break", TokenType::Break},
+        {"continue", TokenType::Continue},
         {"return", TokenType::Return},
+        {"true", TokenType::True},
+        {"false", TokenType::False},
         {"int", TokenType::Type},
         {"float", TokenType::Type},
+        {"bool", TokenType::Type},
+        {"void", TokenType::Type},
     };
     return kKeywords;
 }
@@ -97,13 +104,15 @@ keyword_map() {
 
 void push_token(LexResult& result, TokenType type, std::string_view lexeme,
                 int line, int column,
-                std::optional<std::int64_t> int_value = std::nullopt) {
+                std::optional<std::int64_t> int_value = std::nullopt,
+                std::optional<std::string> string_value = std::nullopt) {
     result.tokens.push_back(Token{
         .type = type,
         .lexeme = std::string(lexeme),
         .line = line,
         .column = column,
         .int_value = int_value,
+        .string_value = std::move(string_value),
     });
 }
 
@@ -173,19 +182,12 @@ void Lexer::skip_whitespace() noexcept {
 
 void Lexer::scan_token(LexResult& result) {
     const char ch = peek();
-    if (ch == '+' || ch == '-' || ch == '*') {
-        const std::size_t start = pos_;
-        const int token_line = line_;
-        const int token_column = column_;
-        advance();
-        TokenType type = TokenType::Star;
-        if (ch == '+') {
-            type = TokenType::Plus;
-        } else if (ch == '-') {
-            type = TokenType::Minus;
-        }
-        push_token(result, type, source_.substr(start, 1), token_line,
-                   token_column);
+    if (ch == '+' || ch == '-' || ch == '*' || ch == '%') {
+        scan_arithmetic_operator(result);
+        return;
+    }
+    if (ch == '"') {
+        scan_string_literal(result);
         return;
     }
     if (is_ascii_digit(ch)) {
@@ -408,7 +410,146 @@ void Lexer::scan_slash_or_comment(LexResult& result) {
         return;
     }
 
+    if (peek() == '=') {
+        advance();
+        push_token(result, TokenType::DivAssign, source_.substr(start, 2),
+                   token_line, token_column);
+        return;
+    }
+
     push_token(result, TokenType::Div, source_.substr(start, 1), token_line,
+               token_column);
+}
+
+void Lexer::scan_string_literal(LexResult& result) {
+    const std::size_t start = pos_;
+    const int token_line = line_;
+    const int token_column = column_;
+    advance();  // opening '"'
+
+    std::string decoded;
+    bool has_error = false;
+    while (!is_at_end()) {
+        const char ch = peek();
+        if (ch == '"') {
+            advance();
+            if (!has_error) {
+                push_token(result, TokenType::String,
+                           source_.substr(start, pos_ - start), token_line,
+                           token_column, std::nullopt, std::move(decoded));
+            }
+            return;
+        }
+        if (ch == '\n' || ch == '\r') {
+            push_error(result, token_line, token_column,
+                       "unterminated string literal");
+            return;
+        }
+        if (ch == '\\') {
+            const int esc_line = line_;
+            const int esc_column = column_;
+            advance();  // '\\'
+            if (is_at_end() || peek() == '\n' || peek() == '\r') {
+                push_error(result, token_line, token_column,
+                           "unterminated string literal");
+                return;
+            }
+            const char esc = advance();
+            switch (esc) {
+                case 'n':
+                    decoded.push_back('\n');
+                    break;
+                case 't':
+                    decoded.push_back('\t');
+                    break;
+                case 'r':
+                    decoded.push_back('\r');
+                    break;
+                case '\\':
+                    decoded.push_back('\\');
+                    break;
+                case '"':
+                    decoded.push_back('"');
+                    break;
+                case '0':
+                    decoded.push_back('\0');
+                    break;
+                default:
+                    push_error(result, esc_line, esc_column,
+                               std::string("invalid escape sequence '\\") +
+                                   esc + "'");
+                    has_error = true;
+                    break;
+            }
+            continue;
+        }
+        decoded.push_back(advance());
+    }
+
+    push_error(result, token_line, token_column, "unterminated string literal");
+}
+
+void Lexer::scan_arithmetic_operator(LexResult& result) {
+    const std::size_t start = pos_;
+    const int token_line = line_;
+    const int token_column = column_;
+    const char first = advance();
+
+    if (first == '+') {
+        if (peek() == '+') {
+            advance();
+            push_token(result, TokenType::PlusPlus, source_.substr(start, 2),
+                       token_line, token_column);
+            return;
+        }
+        if (peek() == '=') {
+            advance();
+            push_token(result, TokenType::PlusAssign, source_.substr(start, 2),
+                       token_line, token_column);
+            return;
+        }
+        push_token(result, TokenType::Plus, source_.substr(start, 1),
+                   token_line, token_column);
+        return;
+    }
+
+    if (first == '-') {
+        if (peek() == '-') {
+            advance();
+            push_token(result, TokenType::MinusMinus, source_.substr(start, 2),
+                       token_line, token_column);
+            return;
+        }
+        if (peek() == '=') {
+            advance();
+            push_token(result, TokenType::MinusAssign, source_.substr(start, 2),
+                       token_line, token_column);
+            return;
+        }
+        push_token(result, TokenType::Minus, source_.substr(start, 1),
+                   token_line, token_column);
+        return;
+    }
+
+    if (first == '*') {
+        if (peek() == '=') {
+            advance();
+            push_token(result, TokenType::StarAssign, source_.substr(start, 2),
+                       token_line, token_column);
+            return;
+        }
+        push_token(result, TokenType::Star, source_.substr(start, 1),
+                   token_line, token_column);
+        return;
+    }
+
+    if (peek() == '=') {
+        advance();
+        push_token(result, TokenType::ModAssign, source_.substr(start, 2),
+                   token_line, token_column);
+        return;
+    }
+    push_token(result, TokenType::Mod, source_.substr(start, 1), token_line,
                token_column);
 }
 
@@ -436,16 +577,26 @@ void Lexer::scan_relational_or_assign(LexResult& result) {
 
     if (peek() == '=') {
         advance();
-        push_token(result, TokenType::RelOp, source_.substr(start, 2),
-                   token_line, token_column);
+        TokenType type = TokenType::Equal;
+        if (first == '!') {
+            type = TokenType::NotEqual;
+        } else if (first == '<') {
+            type = TokenType::LessEqual;
+        } else if (first == '>') {
+            type = TokenType::GreaterEqual;
+        }
+        push_token(result, type, source_.substr(start, 2), token_line,
+                   token_column);
         return;
     }
 
-    TokenType type = TokenType::RelOp;
+    TokenType type = TokenType::Less;
     if (first == '=') {
         type = TokenType::AssignOp;
     } else if (first == '!') {
         type = TokenType::Not;
+    } else if (first == '>') {
+        type = TokenType::Greater;
     }
     push_token(result, type, source_.substr(start, 1), token_line,
                token_column);

@@ -25,51 +25,66 @@ struct InfixInfo {
     int left_bp{0};
     int right_bp{0};
     bool is_assign{false};
+    AssignOp assign_op{AssignOp::Assign};
     BinaryOp op{BinaryOp::Add};
 };
-
-[[nodiscard]] std::optional<InfixInfo> lookup_relop(
-    std::string_view lexeme) noexcept {
-    if (lexeme == "==") {
-        return InfixInfo{
-            .left_bp = 40, .right_bp = 41, .op = BinaryOp::Equal};
-    }
-    if (lexeme == "!=") {
-        return InfixInfo{
-            .left_bp = 40, .right_bp = 41, .op = BinaryOp::NotEqual};
-    }
-    if (lexeme == "<") {
-        return InfixInfo{
-            .left_bp = 50, .right_bp = 51, .op = BinaryOp::Less};
-    }
-    if (lexeme == "<=") {
-        return InfixInfo{
-            .left_bp = 50, .right_bp = 51, .op = BinaryOp::LessEqual};
-    }
-    if (lexeme == ">") {
-        return InfixInfo{
-            .left_bp = 50, .right_bp = 51, .op = BinaryOp::Greater};
-    }
-    if (lexeme == ">=") {
-        return InfixInfo{
-            .left_bp = 50, .right_bp = 51, .op = BinaryOp::GreaterEqual};
-    }
-    return std::nullopt;
-}
 
 [[nodiscard]] std::optional<InfixInfo> lookup_infix(const Token& token) noexcept {
     switch (token.type) {
         case TokenType::AssignOp:
-            return InfixInfo{
-                .left_bp = 10, .right_bp = 10, .is_assign = true};
+            return InfixInfo{.left_bp = 10,
+                             .right_bp = 10,
+                             .is_assign = true,
+                             .assign_op = AssignOp::Assign};
+        case TokenType::PlusAssign:
+            return InfixInfo{.left_bp = 10,
+                             .right_bp = 10,
+                             .is_assign = true,
+                             .assign_op = AssignOp::AddAssign};
+        case TokenType::MinusAssign:
+            return InfixInfo{.left_bp = 10,
+                             .right_bp = 10,
+                             .is_assign = true,
+                             .assign_op = AssignOp::SubAssign};
+        case TokenType::StarAssign:
+            return InfixInfo{.left_bp = 10,
+                             .right_bp = 10,
+                             .is_assign = true,
+                             .assign_op = AssignOp::MulAssign};
+        case TokenType::DivAssign:
+            return InfixInfo{.left_bp = 10,
+                             .right_bp = 10,
+                             .is_assign = true,
+                             .assign_op = AssignOp::DivAssign};
+        case TokenType::ModAssign:
+            return InfixInfo{.left_bp = 10,
+                             .right_bp = 10,
+                             .is_assign = true,
+                             .assign_op = AssignOp::ModAssign};
         case TokenType::Or:
             return InfixInfo{
                 .left_bp = 20, .right_bp = 21, .op = BinaryOp::LogicalOr};
         case TokenType::And:
             return InfixInfo{
                 .left_bp = 30, .right_bp = 31, .op = BinaryOp::LogicalAnd};
-        case TokenType::RelOp:
-            return lookup_relop(token.lexeme);
+        case TokenType::Equal:
+            return InfixInfo{
+                .left_bp = 40, .right_bp = 41, .op = BinaryOp::Equal};
+        case TokenType::NotEqual:
+            return InfixInfo{
+                .left_bp = 40, .right_bp = 41, .op = BinaryOp::NotEqual};
+        case TokenType::Less:
+            return InfixInfo{
+                .left_bp = 50, .right_bp = 51, .op = BinaryOp::Less};
+        case TokenType::LessEqual:
+            return InfixInfo{
+                .left_bp = 50, .right_bp = 51, .op = BinaryOp::LessEqual};
+        case TokenType::Greater:
+            return InfixInfo{
+                .left_bp = 50, .right_bp = 51, .op = BinaryOp::Greater};
+        case TokenType::GreaterEqual:
+            return InfixInfo{
+                .left_bp = 50, .right_bp = 51, .op = BinaryOp::GreaterEqual};
         case TokenType::Plus:
             return InfixInfo{
                 .left_bp = 60, .right_bp = 61, .op = BinaryOp::Add};
@@ -82,6 +97,9 @@ struct InfixInfo {
         case TokenType::Div:
             return InfixInfo{
                 .left_bp = 70, .right_bp = 71, .op = BinaryOp::Div};
+        case TokenType::Mod:
+            return InfixInfo{
+                .left_bp = 70, .right_bp = 71, .op = BinaryOp::Mod};
         default:
             return std::nullopt;
     }
@@ -92,6 +110,9 @@ struct InfixInfo {
         case TokenType::Type:
         case TokenType::If:
         case TokenType::While:
+        case TokenType::For:
+        case TokenType::Break:
+        case TokenType::Continue:
         case TokenType::Return:
         case TokenType::Lc:
         case TokenType::Rc:
@@ -387,6 +408,12 @@ private:
                 return parse_if_stmt();
             case TokenType::While:
                 return parse_while_stmt();
+            case TokenType::For:
+                return parse_for_stmt();
+            case TokenType::Break:
+                return parse_break_stmt();
+            case TokenType::Continue:
+                return parse_continue_stmt();
             case TokenType::Return:
                 return parse_return_stmt();
             case TokenType::Semi: {
@@ -460,6 +487,90 @@ private:
                          });
     }
 
+    [[nodiscard]] StmtPtr parse_for_stmt() {
+        const Token& for_tok = advance();
+        if (expect(TokenType::Lp, "expected '(' after 'for'") == nullptr) {
+            return nullptr;
+        }
+
+        std::vector<StmtPtr> init;
+        if (peek().type == TokenType::Semi) {
+            advance();
+        } else if (peek().type == TokenType::Type) {
+            if (!parse_local_var_decls(init)) {
+                return nullptr;
+            }
+        } else {
+            const int init_line = peek().line;
+            const int init_col = peek().column;
+            ExprPtr init_expr = parse_expression();
+            if (init_expr == nullptr) {
+                return nullptr;
+            }
+            if (expect(TokenType::Semi,
+                       "expected ';' after 'for' initializer") == nullptr) {
+                return nullptr;
+            }
+            init.push_back(make_stmt(init_line, init_col,
+                                     ExprStmt{.expression = std::move(init_expr)}));
+        }
+
+        ExprPtr condition;
+        if (peek().type != TokenType::Semi) {
+            condition = parse_expression();
+            if (condition == nullptr) {
+                return nullptr;
+            }
+        }
+        if (expect(TokenType::Semi, "expected ';' after 'for' condition") ==
+            nullptr) {
+            return nullptr;
+        }
+
+        ExprPtr step;
+        if (peek().type != TokenType::Rp) {
+            step = parse_expression();
+            if (step == nullptr) {
+                return nullptr;
+            }
+        }
+        if (expect(TokenType::Rp, "expected ')' after 'for' clauses") ==
+            nullptr) {
+            return nullptr;
+        }
+
+        StmtPtr body = parse_stmt();
+        if (body == nullptr) {
+            return nullptr;
+        }
+
+        return make_stmt(for_tok.line, for_tok.column,
+                         ForStmt{
+                             .init = std::move(init),
+                             .condition = std::move(condition),
+                             .step = std::move(step),
+                             .body = std::move(body),
+                         });
+    }
+
+    [[nodiscard]] StmtPtr parse_break_stmt() {
+        const Token& break_tok = advance();
+        if (expect(TokenType::Semi, "expected ';' after 'break'") == nullptr) {
+            return nullptr;
+        }
+        return make_stmt(break_tok.line, break_tok.column, BreakStmt{});
+    }
+
+    [[nodiscard]] StmtPtr parse_continue_stmt() {
+        const Token& continue_tok = advance();
+        if (expect(TokenType::Semi, "expected ';' after 'continue'") ==
+            nullptr) {
+            return nullptr;
+        }
+        return make_stmt(continue_tok.line, continue_tok.column,
+                         ContinueStmt{});
+    }
+
     [[nodiscard]] StmtPtr parse_return_stmt() {
         const Token& ret_tok = advance();
         ExprPtr value;
@@ -512,6 +623,7 @@ private:
             if (info->is_assign) {
                 lhs = make_expr(op_tok.line, op_tok.column,
                                 AssignExpr{
+                                    .op = info->assign_op,
                                     .target = std::move(lhs),
                                     .value = std::move(rhs),
                                 });
@@ -534,6 +646,34 @@ private:
                 return parse_unary(UnaryOp::Negate);
             case TokenType::Not:
                 return parse_unary(UnaryOp::LogicalNot);
+            case TokenType::PlusPlus:
+                return parse_unary(UnaryOp::PreIncrement);
+            case TokenType::MinusMinus:
+                return parse_unary(UnaryOp::PreDecrement);
+            default:
+                return parse_postfix();
+        }
+    }
+
+    [[nodiscard]] ExprPtr parse_postfix() {
+        ExprPtr expr = parse_primary();
+        if (expr == nullptr) {
+            return nullptr;
+        }
+        while (peek().type == TokenType::PlusPlus ||
+               peek().type == TokenType::MinusMinus) {
+            const Token& op_tok = advance();
+            const UnaryOp op = (op_tok.type == TokenType::PlusPlus)
+                                   ? UnaryOp::PostIncrement
+                                   : UnaryOp::PostDecrement;
+            expr = make_expr(op_tok.line, op_tok.column,
+                             UnaryExpr{.op = op, .operand = std::move(expr)});
+        }
+        return expr;
+    }
+
+    [[nodiscard]] ExprPtr parse_primary() {
+        switch (peek().type) {
             case TokenType::Lp:
                 return parse_grouped();
             case TokenType::Int: {
@@ -551,6 +691,30 @@ private:
                 return make_expr(tok.line, tok.column,
                                  LiteralExpr{
                                      .value = val,
+                                     .raw_lexeme = tok.lexeme,
+                                 });
+            }
+            case TokenType::True: {
+                const Token& tok = advance();
+                return make_expr(tok.line, tok.column,
+                                 LiteralExpr{
+                                     .value = true,
+                                     .raw_lexeme = tok.lexeme,
+                                 });
+            }
+            case TokenType::False: {
+                const Token& tok = advance();
+                return make_expr(tok.line, tok.column,
+                                 LiteralExpr{
+                                     .value = false,
+                                     .raw_lexeme = tok.lexeme,
+                                 });
+            }
+            case TokenType::String: {
+                const Token& tok = advance();
+                return make_expr(tok.line, tok.column,
+                                 LiteralExpr{
+                                     .value = tok.string_value.value_or(""),
                                      .raw_lexeme = tok.lexeme,
                                  });
             }
@@ -621,6 +785,7 @@ private:
         .line = 0,
         .column = 0,
         .int_value = std::nullopt,
+        .string_value = std::nullopt,
     };
 };
 

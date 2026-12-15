@@ -19,6 +19,9 @@ namespace minicc {
 enum class TypeKind : std::uint8_t {
     Int,
     Float,
+    Bool,
+    Void,
+    String,
     Error,
 };
 

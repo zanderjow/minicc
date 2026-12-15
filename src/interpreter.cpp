@@ -70,8 +70,8 @@ public:
         ScopeMap& target =
             call_stack_.empty() ? globals_ : call_stack_.back().blocks.back();
         const auto [it, inserted] = target.try_emplace(
-            std::move(name),
-            VariableSlot{.declared_type = declared_type, .value = value});
+            std::move(name), VariableSlot{.declared_type = declared_type,
+                                          .value = std::move(value)});
         (void)it;
         return inserted;
     }
@@ -140,6 +140,8 @@ private:
 enum class ControlFlow : std::uint8_t {
     Normal,
     Return,
+    Break,
+    Continue,
     Error,
 };
 
@@ -152,7 +154,7 @@ struct EvalResult {
     }
 
     [[nodiscard]] static EvalResult from_value(Value val) noexcept {
-        return EvalResult{.value = val, .error = std::nullopt};
+        return EvalResult{.value = std::move(val), .error = std::nullopt};
     }
 
     [[nodiscard]] static EvalResult from_error(Diagnostic diag) {
@@ -178,7 +180,23 @@ struct ExecResult {
     [[nodiscard]] static ExecResult returned(Value val, int line,
                                              int column) noexcept {
         return ExecResult{.flow = ControlFlow::Return,
-                          .value = val,
+                          .value = std::move(val),
+                          .line = line,
+                          .column = column,
+                          .error = std::nullopt};
+    }
+
+    [[nodiscard]] static ExecResult broke(int line, int column) noexcept {
+        return ExecResult{.flow = ControlFlow::Break,
+                          .value = {},
+                          .line = line,
+                          .column = column,
+                          .error = std::nullopt};
+    }
+
+    [[nodiscard]] static ExecResult continued(int line, int column) noexcept {
+        return ExecResult{.flow = ControlFlow::Continue,
+                          .value = {},
                           .line = line,
                           .column = column,
                           .error = std::nullopt};
@@ -203,24 +221,84 @@ struct ExecResult {
     };
 }
 
-[[nodiscard]] Value default_value_for(TypeKind type) noexcept {
-    if (type == TypeKind::Float) {
-        return Value{.data = 0.0};
+[[nodiscard]] bool is_scalar_value(const Value& value) noexcept {
+    return value.is_int() || value.is_float() || value.is_bool();
+}
+
+[[nodiscard]] bool is_integral_value(const Value& value) noexcept {
+    return value.is_int() || value.is_bool();
+}
+
+[[nodiscard]] BinaryOp compound_assign_binary_op(AssignOp op) noexcept {
+    switch (op) {
+        case AssignOp::AddAssign:
+            return BinaryOp::Add;
+        case AssignOp::SubAssign:
+            return BinaryOp::Sub;
+        case AssignOp::MulAssign:
+            return BinaryOp::Mul;
+        case AssignOp::DivAssign:
+            return BinaryOp::Div;
+        case AssignOp::ModAssign:
+            return BinaryOp::Mod;
+        case AssignOp::Assign:
+            break;
     }
-    return Value{.data = std::int64_t{0}};
+    return BinaryOp::Add;
+}
+
+[[nodiscard]] Value default_value_for(TypeKind type) noexcept {
+    switch (type) {
+        case TypeKind::Float:
+            return Value{.data = 0.0};
+        case TypeKind::Bool:
+            return Value{.data = false};
+        case TypeKind::Void:
+            return Value{.data = std::monostate{}};
+        default:
+            return Value{.data = std::int64_t{0}};
+    }
 }
 
 [[nodiscard]] EvalResult coerce_value(TypeKind target, const Value& value,
                                       int line, int column) {
-    if (target == TypeKind::Int) {
-        if (value.is_int()) {
-            return EvalResult::from_value(value);
+    if (target == TypeKind::Void) {
+        if (value.is_void()) {
+            return EvalResult::from_value(Value{.data = std::monostate{}});
         }
         return EvalResult::from_error(make_runtime_error(
-            line, column, "cannot narrow 'float' value to 'int'"));
+            line, column, "void function should not return a value"));
+    }
+    if (target == TypeKind::Bool) {
+        if (is_scalar_value(value)) {
+            return EvalResult::from_value(Value{.data = value.is_truthy()});
+        }
+        return EvalResult::from_error(make_runtime_error(
+            line, column,
+            "cannot convert '" + std::string(type_name(value.type())) +
+                "' value to 'bool'"));
+    }
+    if (target == TypeKind::Int) {
+        if (value.is_int() || value.is_bool()) {
+            return EvalResult::from_value(Value{.data = value.as_int()});
+        }
+        if (value.is_float()) {
+            return EvalResult::from_error(make_runtime_error(
+                line, column, "cannot narrow 'float' value to 'int'"));
+        }
+        return EvalResult::from_error(make_runtime_error(
+            line, column,
+            "cannot convert '" + std::string(type_name(value.type())) +
+                "' value to 'int'"));
     }
     if (target == TypeKind::Float) {
-        return EvalResult::from_value(Value{.data = value.as_double()});
+        if (is_scalar_value(value)) {
+            return EvalResult::from_value(Value{.data = value.as_double()});
+        }
+        return EvalResult::from_error(make_runtime_error(
+            line, column,
+            "cannot convert '" + std::string(type_name(value.type())) +
+                "' value to 'float'"));
     }
     return EvalResult::from_error(
         make_runtime_error(line, column, "invalid target type"));
@@ -295,6 +373,16 @@ struct ExecResult {
                     make_runtime_error(line, column, "integer overflow"));
             }
             return EvalResult::from_value(Value{.data = lhs / rhs});
+        case BinaryOp::Mod:
+            if (rhs == 0) {
+                return EvalResult::from_error(
+                    make_runtime_error(line, column, "division by zero"));
+            }
+            if (lhs == kMin && rhs == -1) {
+                return EvalResult::from_error(
+                    make_runtime_error(line, column, "integer overflow"));
+            }
+            return EvalResult::from_value(Value{.data = lhs % rhs});
         default:
             return EvalResult::from_error(
                 make_runtime_error(line, column, "unsupported binary operator"));
@@ -350,8 +438,57 @@ template <typename T>
             return EvalResult::from_error(make_runtime_error(
                 line, column, "unsupported relational operator"));
     }
-    return EvalResult::from_value(
-        Value{.data = static_cast<std::int64_t>(result ? 1 : 0)});
+    return EvalResult::from_value(Value{.data = result});
+}
+
+[[nodiscard]] EvalResult eval_binary_values(BinaryOp op, const Value& lhs,
+                                            const Value& rhs, int line,
+                                            int column) {
+    if (op == BinaryOp::Mod) {
+        if (!is_integral_value(lhs) || !is_integral_value(rhs)) {
+            return EvalResult::from_error(make_runtime_error(
+                line, column, "modulo operator requires integral operands"));
+        }
+        return eval_int_arithmetic(BinaryOp::Mod, lhs.as_int(), rhs.as_int(),
+                                   line, column);
+    }
+
+    if (!is_scalar_value(lhs) || !is_scalar_value(rhs)) {
+        return EvalResult::from_error(make_runtime_error(
+            line, column, "invalid operand types for binary operator"));
+    }
+
+    const bool use_float = lhs.is_float() || rhs.is_float();
+    switch (op) {
+        case BinaryOp::Add:
+        case BinaryOp::Sub:
+        case BinaryOp::Mul:
+        case BinaryOp::Div:
+            if (use_float) {
+                return eval_float_arithmetic(op, lhs.as_double(),
+                                             rhs.as_double(), line, column);
+            }
+            return eval_int_arithmetic(op, lhs.as_int(), rhs.as_int(), line,
+                                       column);
+        case BinaryOp::Equal:
+        case BinaryOp::NotEqual:
+        case BinaryOp::Less:
+        case BinaryOp::LessEqual:
+        case BinaryOp::Greater:
+        case BinaryOp::GreaterEqual:
+            if (use_float) {
+                return eval_relational(op, lhs.as_double(), rhs.as_double(),
+                                       line, column);
+            }
+            return eval_relational(op, lhs.as_int(), rhs.as_int(), line,
+                                   column);
+        case BinaryOp::Mod:
+        case BinaryOp::LogicalAnd:
+        case BinaryOp::LogicalOr:
+            break;
+    }
+    return EvalResult::from_error(
+        make_runtime_error(line, column, "unsupported binary operator"));
 }
 
 class InterpreterImpl {
@@ -431,9 +568,9 @@ private:
         }
 
         const auto var_type = parse_type_name(var.type_name);
-        if (!var_type.has_value()) {
+        if (!var_type.has_value() || *var_type == TypeKind::Void) {
             return ExecResult::failed(make_runtime_error(
-                var.line, var.column, "unknown type '" + var.type_name + "'"));
+                var.line, var.column, "invalid variable type '" + var.type_name + "'"));
         }
 
         Value init_val = default_value_for(*var_type);
@@ -470,6 +607,15 @@ private:
                 [&](const IfStmt& if_stmt) { return exec_if_stmt(if_stmt); },
                 [&](const WhileStmt& while_stmt) {
                     return exec_while_stmt(while_stmt, stmt.line, stmt.column);
+                },
+                [&](const ForStmt& for_stmt) {
+                    return exec_for_stmt(for_stmt, stmt.line, stmt.column);
+                },
+                [&](const BreakStmt&) {
+                    return ExecResult::broke(stmt.line, stmt.column);
+                },
+                [&](const ContinueStmt&) {
+                    return ExecResult::continued(stmt.line, stmt.column);
                 },
                 [&](const ReturnStmt& ret) {
                     return exec_return_stmt(ret, stmt.line, stmt.column);
@@ -539,8 +685,56 @@ private:
             }
             if (while_stmt.body != nullptr) {
                 const ExecResult body_res = exec_stmt(*while_stmt.body);
+                if (body_res.flow == ControlFlow::Break) {
+                    break;
+                }
+                if (body_res.flow == ControlFlow::Continue) {
+                    continue;
+                }
                 if (body_res.flow != ControlFlow::Normal) {
                     return body_res;
+                }
+            }
+        }
+        return ExecResult::normal();
+    }
+
+    [[nodiscard]] ExecResult exec_for_stmt(const ForStmt& for_stmt, int line,
+                                           int column) {
+        const BlockScopeGuard guard(env_);
+        const ExecResult init_res = exec_stmt_list(for_stmt.init);
+        if (init_res.flow != ControlFlow::Normal) {
+            return init_res;
+        }
+
+        while (true) {
+            if (auto limit_err = consume_step(line, column);
+                limit_err.has_value()) {
+                return ExecResult::failed(std::move(*limit_err));
+            }
+            if (for_stmt.condition != nullptr) {
+                const EvalResult cond_res = eval_expr(*for_stmt.condition);
+                if (!cond_res.ok()) {
+                    return ExecResult::failed(*cond_res.error);
+                }
+                if (!cond_res.value->is_truthy()) {
+                    break;
+                }
+            }
+            if (for_stmt.body != nullptr) {
+                const ExecResult body_res = exec_stmt(*for_stmt.body);
+                if (body_res.flow == ControlFlow::Break) {
+                    break;
+                }
+                if (body_res.flow == ControlFlow::Return ||
+                    body_res.flow == ControlFlow::Error) {
+                    return body_res;
+                }
+            }
+            if (for_stmt.step != nullptr) {
+                const EvalResult step_res = eval_expr(*for_stmt.step);
+                if (!step_res.ok()) {
+                    return ExecResult::failed(*step_res.error);
                 }
             }
         }
@@ -550,8 +744,8 @@ private:
     [[nodiscard]] ExecResult exec_return_stmt(const ReturnStmt& ret, int line,
                                               int column) {
         if (ret.value == nullptr) {
-            return ExecResult::failed(
-                make_runtime_error(line, column, "missing return value"));
+            return ExecResult::returned(Value{.data = std::monostate{}}, line,
+                                        column);
         }
         const EvalResult val_res = eval_expr(*ret.value);
         if (!val_res.ok()) {
@@ -594,9 +788,9 @@ private:
             expr.node);
     }
 
-    [[nodiscard]] static EvalResult eval_literal_expr(
-        const LiteralExpr& lit) noexcept {
-        return EvalResult::from_value(Value{.data = lit.value});
+    [[nodiscard]] static EvalResult eval_literal_expr(const LiteralExpr& lit) {
+        return EvalResult::from_value(std::visit(
+            [](const auto& val) { return Value{.data = val}; }, lit.value));
     }
 
     [[nodiscard]] EvalResult eval_var_expr(const VarExpr& var, int line,
@@ -609,30 +803,89 @@ private:
         return EvalResult::from_value(slot->value);
     }
 
+    [[nodiscard]] EvalResult eval_update_expr(const UnaryExpr& unary, int line,
+                                              int column) {
+        const auto* target_var = std::get_if<VarExpr>(&unary.operand->node);
+        if (target_var == nullptr) {
+            return EvalResult::from_error(make_runtime_error(
+                unary.operand->line, unary.operand->column,
+                "expression is not assignable"));
+        }
+        VariableSlot* slot = env_.lookup(target_var->name);
+        if (slot == nullptr) {
+            return EvalResult::from_error(make_runtime_error(
+                unary.operand->line, unary.operand->column,
+                "use of undeclared identifier '" + target_var->name + "'"));
+        }
+
+        const bool is_inc = unary.op == UnaryOp::PreIncrement ||
+                            unary.op == UnaryOp::PostIncrement;
+        const bool is_prefix = unary.op == UnaryOp::PreIncrement ||
+                               unary.op == UnaryOp::PreDecrement;
+
+        if (slot->declared_type == TypeKind::Int) {
+            const std::int64_t old_val = slot->value.as_int();
+            const std::int64_t delta = is_inc ? 1 : -1;
+            if (add_overflows(old_val, delta)) {
+                return EvalResult::from_error(
+                    make_runtime_error(line, column, "integer overflow"));
+            }
+            const std::int64_t new_val = old_val + delta;
+            slot->value = Value{.data = new_val};
+            return EvalResult::from_value(
+                Value{.data = is_prefix ? new_val : old_val});
+        }
+
+        if (slot->declared_type == TypeKind::Float) {
+            const double old_val = slot->value.as_double();
+            const double new_val = is_inc ? (old_val + 1.0) : (old_val - 1.0);
+            slot->value = Value{.data = new_val};
+            return EvalResult::from_value(
+                Value{.data = is_prefix ? new_val : old_val});
+        }
+
+        return EvalResult::from_error(make_runtime_error(
+            line, column,
+            "invalid operand type '" +
+                std::string(type_name(slot->declared_type)) +
+                "' for unary '" + std::string(unary_op_symbol(unary.op)) +
+                "'"));
+    }
+
     [[nodiscard]] EvalResult eval_unary_expr(const UnaryExpr& unary, int line,
                                              int column) {
         if (unary.operand == nullptr) {
             return EvalResult::from_error(
                 make_runtime_error(line, column, "missing unary operand"));
         }
+        if (unary.op == UnaryOp::PreIncrement ||
+            unary.op == UnaryOp::PreDecrement ||
+            unary.op == UnaryOp::PostIncrement ||
+            unary.op == UnaryOp::PostDecrement) {
+            return eval_update_expr(unary, line, column);
+        }
+
         EvalResult operand_res = eval_expr(*unary.operand);
         if (!operand_res.ok()) {
             return operand_res;
         }
         const Value val = *operand_res.value;
+        if (!is_scalar_value(val)) {
+            return EvalResult::from_error(make_runtime_error(
+                line, column, "invalid operand type for unary operator"));
+        }
         if (unary.op == UnaryOp::LogicalNot) {
-            return EvalResult::from_value(Value{
-                .data = static_cast<std::int64_t>(val.is_truthy() ? 0 : 1)});
+            return EvalResult::from_value(Value{.data = !val.is_truthy()});
         }
-        if (val.is_int()) {
-            const std::int64_t raw = val.as_int();
-            if (raw == std::numeric_limits<std::int64_t>::min()) {
-                return EvalResult::from_error(
-                    make_runtime_error(line, column, "integer overflow"));
-            }
-            return EvalResult::from_value(Value{.data = -raw});
+        if (val.is_float()) {
+            return EvalResult::from_value(Value{.data = -val.as_double()});
         }
-        return EvalResult::from_value(Value{.data = -val.as_double()});
+        const std::int64_t raw = val.as_int();
+        if (raw == std::numeric_limits<std::int64_t>::min()) {
+            return EvalResult::from_error(
+                make_runtime_error(line, column, "integer overflow"));
+        }
+        return EvalResult::from_value(Value{.data = -raw});
     }
 
     [[nodiscard]] EvalResult eval_logical_binary(const BinaryExpr& binary) {
@@ -642,18 +895,16 @@ private:
         }
         const bool lhs_truth = lhs_res.value->is_truthy();
         if (binary.op == BinaryOp::LogicalAnd && !lhs_truth) {
-            return EvalResult::from_value(Value{.data = std::int64_t{0}});
+            return EvalResult::from_value(Value{.data = false});
         }
         if (binary.op == BinaryOp::LogicalOr && lhs_truth) {
-            return EvalResult::from_value(Value{.data = std::int64_t{1}});
+            return EvalResult::from_value(Value{.data = true});
         }
         EvalResult rhs_res = eval_expr(*binary.rhs);
         if (!rhs_res.ok()) {
             return rhs_res;
         }
-        return EvalResult::from_value(Value{
-            .data = static_cast<std::int64_t>(
-                rhs_res.value->is_truthy() ? 1 : 0)});
+        return EvalResult::from_value(Value{.data = rhs_res.value->is_truthy()});
     }
 
     [[nodiscard]] EvalResult eval_binary_expr(const BinaryExpr& binary,
@@ -676,39 +927,8 @@ private:
             return rhs_res;
         }
 
-        const Value lhs = *lhs_res.value;
-        const Value rhs = *rhs_res.value;
-        const bool use_float = lhs.is_float() || rhs.is_float();
-
-        switch (binary.op) {
-            case BinaryOp::Add:
-            case BinaryOp::Sub:
-            case BinaryOp::Mul:
-            case BinaryOp::Div:
-                if (use_float) {
-                    return eval_float_arithmetic(binary.op, lhs.as_double(),
-                                                 rhs.as_double(), line, column);
-                }
-                return eval_int_arithmetic(binary.op, lhs.as_int(),
-                                           rhs.as_int(), line, column);
-            case BinaryOp::Equal:
-            case BinaryOp::NotEqual:
-            case BinaryOp::Less:
-            case BinaryOp::LessEqual:
-            case BinaryOp::Greater:
-            case BinaryOp::GreaterEqual:
-                if (use_float) {
-                    return eval_relational(binary.op, lhs.as_double(),
-                                           rhs.as_double(), line, column);
-                }
-                return eval_relational(binary.op, lhs.as_int(), rhs.as_int(),
-                                       line, column);
-            case BinaryOp::LogicalAnd:
-            case BinaryOp::LogicalOr:
-                break;
-        }
-        return EvalResult::from_error(
-            make_runtime_error(line, column, "unsupported binary operator"));
+        return eval_binary_values(binary.op, *lhs_res.value, *rhs_res.value,
+                                  line, column);
     }
 
     [[nodiscard]] EvalResult eval_assign_expr(const AssignExpr& assign,
@@ -736,12 +956,23 @@ private:
                 "use of undeclared identifier '" + target_var->name + "'"));
         }
 
+        Value computed = *rhs_res.value;
+        if (assign.op != AssignOp::Assign) {
+            const BinaryOp bin_op = compound_assign_binary_op(assign.op);
+            EvalResult bin_res = eval_binary_values(bin_op, slot->value,
+                                                    computed, line, column);
+            if (!bin_res.ok()) {
+                return bin_res;
+            }
+            computed = std::move(*bin_res.value);
+        }
+
         EvalResult coerced =
-            coerce_value(slot->declared_type, *rhs_res.value, line, column);
+            coerce_value(slot->declared_type, computed, line, column);
         if (!coerced.ok()) {
             return coerced;
         }
-        slot->value = *coerced.value;
+        slot->value = std::move(*coerced.value);
         return EvalResult::from_value(slot->value);
     }
 
@@ -762,14 +993,27 @@ private:
         }
 
         if (call.callee == "print") {
-            if (arg_values.size() != 1) {
+            if (arg_values.empty()) {
                 return EvalResult::from_error(make_runtime_error(
                     line, column,
-                    "function 'print' expects 1 argument(s), but got " +
-                        std::to_string(arg_values.size())));
+                    "function 'print' expects at least 1 argument(s), but got "
+                    "0"));
+            }
+            for (const auto& arg_val : arg_values) {
+                if (arg_val.is_void()) {
+                    return EvalResult::from_error(make_runtime_error(
+                        line, column,
+                        "builtin 'print' cannot print value of type 'void'"));
+                }
             }
             if (options_.output != nullptr) {
-                *options_.output << format_value(arg_values[0]) << '\n';
+                for (std::size_t idx = 0; idx < arg_values.size(); ++idx) {
+                    if (idx > 0) {
+                        *options_.output << ' ';
+                    }
+                    *options_.output << format_value(arg_values[idx]);
+                }
+                *options_.output << '\n';
             }
             return EvalResult::from_value(Value{.data = std::int64_t{0}});
         }
@@ -845,9 +1089,27 @@ private:
         if (body_res.flow == ControlFlow::Error) {
             return EvalResult::from_error(*body_res.error);
         }
+        if (body_res.flow == ControlFlow::Break) {
+            return EvalResult::from_error(make_runtime_error(
+                body_res.line, body_res.column,
+                "break statement not within a loop"));
+        }
+        if (body_res.flow == ControlFlow::Continue) {
+            return EvalResult::from_error(make_runtime_error(
+                body_res.line, body_res.column,
+                "continue statement not within a loop"));
+        }
         if (body_res.flow == ControlFlow::Return) {
+            if (*ret_type != TypeKind::Void && body_res.value.is_void()) {
+                return EvalResult::from_error(make_runtime_error(
+                    body_res.line, body_res.column, "missing return value"));
+            }
             return coerce_value(*ret_type, body_res.value, body_res.line,
                                 body_res.column);
+        }
+
+        if (*ret_type == TypeKind::Void) {
+            return EvalResult::from_value(Value{.data = std::monostate{}});
         }
 
         if (fn.name == "main") {
@@ -869,6 +1131,10 @@ private:
 
 }  // namespace
 
+bool Value::is_void() const noexcept {
+    return std::holds_alternative<std::monostate>(data);
+}
+
 bool Value::is_int() const noexcept {
     return std::holds_alternative<std::int64_t>(data);
 }
@@ -877,13 +1143,36 @@ bool Value::is_float() const noexcept {
     return std::holds_alternative<double>(data);
 }
 
+bool Value::is_bool() const noexcept {
+    return std::holds_alternative<bool>(data);
+}
+
+bool Value::is_string() const noexcept {
+    return std::holds_alternative<std::string>(data);
+}
+
 TypeKind Value::type() const noexcept {
-    return is_int() ? TypeKind::Int : TypeKind::Float;
+    if (is_int()) {
+        return TypeKind::Int;
+    }
+    if (is_float()) {
+        return TypeKind::Float;
+    }
+    if (is_bool()) {
+        return TypeKind::Bool;
+    }
+    if (is_string()) {
+        return TypeKind::String;
+    }
+    return TypeKind::Void;
 }
 
 std::int64_t Value::as_int() const noexcept {
     if (const auto* val = std::get_if<std::int64_t>(&data); val != nullptr) {
         return *val;
+    }
+    if (const auto* val = std::get_if<bool>(&data); val != nullptr) {
+        return *val ? 1 : 0;
     }
     return 0;
 }
@@ -892,17 +1181,47 @@ double Value::as_double() const noexcept {
     if (const auto* val = std::get_if<double>(&data); val != nullptr) {
         return *val;
     }
-    return static_cast<double>(std::get<std::int64_t>(data));
+    if (const auto* val = std::get_if<std::int64_t>(&data); val != nullptr) {
+        return static_cast<double>(*val);
+    }
+    if (const auto* val = std::get_if<bool>(&data); val != nullptr) {
+        return *val ? 1.0 : 0.0;
+    }
+    return 0.0;
+}
+
+bool Value::as_bool() const noexcept { return is_truthy(); }
+
+std::string_view Value::as_string() const noexcept {
+    if (const auto* val = std::get_if<std::string>(&data); val != nullptr) {
+        return *val;
+    }
+    return {};
 }
 
 bool Value::is_truthy() const noexcept {
+    if (const auto* val = std::get_if<bool>(&data); val != nullptr) {
+        return *val;
+    }
     if (const auto* val = std::get_if<std::int64_t>(&data); val != nullptr) {
         return *val != 0;
     }
-    return std::get<double>(data) != 0.0;
+    if (const auto* val = std::get_if<double>(&data); val != nullptr) {
+        return *val != 0.0;
+    }
+    return false;
 }
 
 std::string format_value(const Value& value) {
+    if (value.is_void()) {
+        return "void";
+    }
+    if (value.is_bool()) {
+        return value.as_bool() ? "true" : "false";
+    }
+    if (value.is_string()) {
+        return std::string(value.as_string());
+    }
     if (value.is_int()) {
         return std::to_string(value.as_int());
     }

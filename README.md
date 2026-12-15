@@ -1,16 +1,16 @@
 # minicc
 
-`minicc` 是一个使用纯标准 **C++20** 编写的小型 C 语言编译器前端与树遍历解释器（v0.1.0），实现了完整的 `Lexer → Parser (AST) → Semantic Analyzer → Tree-Walking Interpreter` 流水线。
+`minicc` 是一个使用纯标准 **C++20** 编写的小型 C 语言编译器前端与树遍历解释器（v0.2.0），实现了完整的 `Lexer → Parser (AST) → Semantic Analyzer → Tree-Walking Interpreter` 流水线。
 
 ## 核心特性
 
 - **零外部依赖、纯标准 C++20**：不引入平台专属头文件，支持 macOS 与 Windows 原生构建。
 - **库与 CLI 解耦**：核心模块封装为静态库 `minicc_core`，无全局变量、不直接调用 `exit()`、不写死 `std::cout`，统一通过返回值、注入输出流与 `Diagnostic` 结构传递结果。
 - **完整前端与解释执行**：
-  - **词法分析（Lexer）**：支持关键字（`struct`、`if`、`else`、`while`、`return`）、基础类型（`int`、`float`）、标识符、十/八/十六进制整数、浮点数（含科学计数法）、算术/关系/逻辑/赋值运算符、界符、`//` 与 `/* */` 注释，并精确追踪 1-based 行/列号。
-  - **语法分析与强类型 AST（Parser）**：采用递归下降 + Pratt 表达式解析，支持完整运算符优先级与结合性、悬空 `else`、嵌套块、多变量声明、块内声明与语句混排及语法错误恢复。
-  - **语义分析（Sema）**：支持全局/函数/块级三层词法作用域与遮蔽、两遍函数签名预注册（直接递归、相互递归、前向调用）、`int → float` 隐式宽化与禁止 `float → int` 隐式窄化、左值检查、调用签名与 `return` 类型校验，以及内置 `print(x)`。
-  - **树遍历解释器（Interpreter）**：强类型运行时值 `Value`、独立调用栈帧与 RAII 作用域守卫、短路逻辑求值、整/浮点除零与 64 位整数溢出检测、`main()` C99 隐式返回 `0`，以及调用深度与执行步数保护。
+  - **词法分析（Lexer）**：支持关键字（`struct`、`if`、`else`、`while`、`for`、`break`、`continue`、`return`、`true`、`false`）、基础类型（`int`、`float`、`bool`、`void`）、标识符、十/八/十六进制整数、浮点数（含科学计数法）、只读字符串字面量（含 `\n`/`\t`/`\r`/`\\`/`\"`/`\0` 转义）、算术/取模/自增自减/复合赋值/独立关系/逻辑运算符、界符、`//` 与 `/* */` 注释，并精确追踪 1-based 行/列号。
+  - **语法分析与强类型 AST（Parser）**：采用递归下降 + Pratt 表达式解析，支持完整运算符优先级与结合性（含后缀/前缀 `++`/`--` 与右结合复合赋值）、`if`/`else`、`while`、`for`、`break`、`continue`、悬空 `else`、嵌套块、多变量声明、块内声明与语句混排及语法错误恢复。
+  - **语义分析（Sema）**：支持全局/函数/块级及 `for` 语句独立词法作用域与遮蔽、两遍函数签名预注册（直接递归、相互递归、前向调用）、`bool → int → float` 隐式宽化与目标 `bool` 真值转换、禁止 `float → int` 隐式窄化、`void` 返回与表达式约束、循环深度校验（禁止循环外 `break`/`continue`）、左值与 `%`/`++`/`--`/复合赋值校验，以及多参数内置 `print(...)`。
+  - **树遍历解释器（Interpreter）**：强类型运行时值 `Value`（`void`/`int`/`float`/`bool`/`string`）、独立调用栈帧与 RAII 作用域守卫、短路逻辑求值、`for` 循环（`continue` 正确执行 `step`）、整/浮点除零与 64 位整数溢出检测（含 `%` 与 `++`/`--`）、`main()` C99 隐式返回 `0`，以及调用深度与执行步数保护。
 
 ## 流水线架构
 
@@ -41,7 +41,8 @@ minicc/
 ├── ROADMAP.md                         # 架构总览与演进路线图
 ├── examples/
 │   ├── fibonacci.c                    # 递归斐波那契示例
-│   └── mixed_math.c                   # 混合 int/float 计算与控制流示例
+│   ├── mixed_math.c                   # 混合 int/float 计算与控制流示例
+│   └── primes.c                       # Phase 4.1 综合示例（for/break/continue/%/++/bool/void/多参 print）
 ├── include/minicc/
 │   ├── detail/
 │   │   └── utils.h                    # 内部共享工具（Overloaded、TransparentStringHash）
@@ -106,6 +107,7 @@ Usage: minicc [--tokens | --ast | --dump-ast | --check | --run] [--print-result]
 
 # 解释执行示例程序
 ./out/build/debug/minicc --run examples/fibonacci.c
+./out/build/debug/minicc --run examples/primes.c
 
 # 解释执行并额外打印 main() 返回值
 ./out/build/debug/minicc --run --print-result examples/fibonacci.c

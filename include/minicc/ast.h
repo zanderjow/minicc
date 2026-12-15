@@ -19,6 +19,10 @@ using StmtPtr = std::unique_ptr<Stmt>;
 enum class UnaryOp : std::uint8_t {
     Negate,
     LogicalNot,
+    PreIncrement,
+    PreDecrement,
+    PostIncrement,
+    PostDecrement,
 };
 
 enum class BinaryOp : std::uint8_t {
@@ -26,6 +30,7 @@ enum class BinaryOp : std::uint8_t {
     Sub,
     Mul,
     Div,
+    Mod,
     Equal,
     NotEqual,
     Less,
@@ -36,8 +41,17 @@ enum class BinaryOp : std::uint8_t {
     LogicalOr,
 };
 
+enum class AssignOp : std::uint8_t {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+};
+
 struct LiteralExpr {
-    std::variant<std::int64_t, double> value;
+    std::variant<std::int64_t, double, bool, std::string> value;
     std::string raw_lexeme;
 };
 
@@ -57,6 +71,7 @@ struct BinaryExpr {
 };
 
 struct AssignExpr {
+    AssignOp op{AssignOp::Assign};
     ExprPtr target;
     ExprPtr value;
 };
@@ -105,6 +120,17 @@ struct WhileStmt {
     StmtPtr body;
 };
 
+struct ForStmt {
+    std::vector<StmtPtr> init;
+    ExprPtr condition;
+    ExprPtr step;
+    StmtPtr body;
+};
+
+struct BreakStmt {};
+
+struct ContinueStmt {};
+
 struct ReturnStmt {
     ExprPtr value;
 };
@@ -114,8 +140,9 @@ struct ExprStmt {
 };
 
 struct Stmt {
-    using Variant = std::variant<BlockStmt, IfStmt, WhileStmt, ReturnStmt,
-                                 ExprStmt, VarDecl>;
+    using Variant =
+        std::variant<BlockStmt, IfStmt, WhileStmt, ForStmt, BreakStmt,
+                     ContinueStmt, ReturnStmt, ExprStmt, VarDecl>;
 
     int line{0};
     int column{0};
@@ -142,6 +169,7 @@ struct Program {
 
 [[nodiscard]] std::string_view unary_op_symbol(UnaryOp op) noexcept;
 [[nodiscard]] std::string_view binary_op_symbol(BinaryOp op) noexcept;
+[[nodiscard]] std::string_view assign_op_symbol(AssignOp op) noexcept;
 [[nodiscard]] std::string format_ast(const Program& program);
 
 }  // namespace minicc
