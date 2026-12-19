@@ -4,7 +4,6 @@ project(minicc VERSION 0.2.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_library(minicc_core STATIC
     src/ast.cpp
@@ -18,7 +17,11 @@ add_library(minicc_core STATIC
 
 target_include_directories(minicc_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-target_compile_options(minicc_core PUBLIC -Wall -Wextra)
+if(MSVC)
+    target_compile_options(minicc_core PUBLIC /W4 /permissive- /utf-8)
+else()
+    target_compile_options(minicc_core PUBLIC -Wall -Wextra)
+endif()
 
 add_executable(minicc src/main.cpp)
 target_link_libraries(minicc PRIVATE minicc_core)

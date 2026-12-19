@@ -9,7 +9,8 @@
 ```text
 minicc/
 ├── CMakeLists.txt                     # CMake 构建配置：minicc_core 静态库 + minicc CLI + CTest
-├── .clangd                            # 静态分析规则（-Wall -Wextra, UnusedIncludes: Strict, clang-tidy）
+├── CMakePresets.json                  # 跨平台 CMake 预设（Ninja + Debug + compile_commands.json）
+├── .clangd                            # 静态分析规则（UnusedIncludes: Strict, clang-tidy）
 ├── README.md                          # 项目说明、构建命令与 CLI 示例
 ├── ROADMAP.md                         # 本文档
 ├── examples/
@@ -48,18 +49,18 @@ minicc/
 ### 常用构建与验证命令
 ```bash
 # 配置与编译
-cmake -S . -B out/build/debug -DCMAKE_BUILD_TYPE=Debug
-cmake --build out/build/debug
+cmake --preset default
+cmake --build build/default
 
 # 运行单元测试
-ctest --test-dir out/build/debug --output-on-failure
+ctest --test-dir build/default --output-on-failure
 
 # 运行主程序（stdin 或文件；支持 --tokens / --ast / --dump-ast / --check / --run / --print-result）
-./out/build/debug/minicc --tokens examples/fibonacci.c
-./out/build/debug/minicc --ast examples/fibonacci.c
-./out/build/debug/minicc --check examples/mixed_math.c
-./out/build/debug/minicc --run examples/fibonacci.c
-./out/build/debug/minicc --run --print-result examples/fibonacci.c
+./build/default/minicc --tokens examples/fibonacci.c
+./build/default/minicc --ast examples/fibonacci.c
+./build/default/minicc --check examples/mixed_math.c
+./build/default/minicc --run examples/fibonacci.c
+./build/default/minicc --run --print-result examples/fibonacci.c
 ```
 
 ---

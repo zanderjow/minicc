@@ -1,14 +1,11 @@
 # Build outputs
-out/
 build/
-cmake-build-*/
 compile_commands.json
 CMakeCache.txt
 CMakeFiles/
 Testing/
 
-# Local CMake presets
-CMakePresets.json
+# Local CMake user presets
 CMakeUserPresets.json
 
 # IDE & tool caches

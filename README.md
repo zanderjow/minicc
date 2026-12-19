@@ -36,7 +36,8 @@ Source Code
 ```text
 minicc/
 ├── CMakeLists.txt                     # CMake 构建配置：minicc_core + minicc CLI + CTest
-├── .clangd                            # 静态分析规则（-Wall -Wextra, UnusedIncludes: Strict, clang-tidy）
+├── CMakePresets.json                  # 跨平台 CMake 预设（Ninja + Debug + compile_commands.json）
+├── .clangd                            # 静态分析规则（UnusedIncludes: Strict, clang-tidy）
 ├── README.md                          # 项目说明文档
 ├── ROADMAP.md                         # 架构总览与演进路线图
 ├── examples/
@@ -68,15 +69,15 @@ minicc/
 
 ## 构建与测试
 
-使用任意支持 C++20 的编译器（Clang / GCC / MSVC）和 CMake 3.16+ 构建即可：
+使用任意支持 C++20 的编译器（Clang / GCC / MSVC）、CMake 3.28+ 与 Ninja，通过 `CMakePresets.json` 构建：
 
 ```bash
-cmake -S . -B out/build/debug -DCMAKE_BUILD_TYPE=Debug
-cmake --build out/build/debug
-ctest --test-dir out/build/debug --output-on-failure
+cmake --preset default
+cmake --build build/default
+ctest --test-dir build/default --output-on-failure
 ```
 
-> 使用多配置生成器（如 Visual Studio / Xcode）时，在 `cmake --build` 与 `ctest` 命令后按需补充 `--config Debug` / `-C Debug`。
+> Windows 命令行请在 Developer PowerShell for VS 中执行（或直接通过 VS Code CMake Tools 构建）；macOS 需先安装 `ninja`（如 `brew install ninja`）。
 
 ## CLI 用法
 
@@ -97,21 +98,21 @@ Usage: minicc [--tokens | --ast | --dump-ast | --check | --run] [--print-result]
 
 ```bash
 # 查看词法 Token 流
-./out/build/debug/minicc --tokens examples/fibonacci.c
+./build/default/minicc --tokens examples/fibonacci.c
 
 # 打印语义校验后的 AST
-./out/build/debug/minicc --ast examples/fibonacci.c
+./build/default/minicc --ast examples/fibonacci.c
 
 # 仅执行前端静态检查
-./out/build/debug/minicc --check examples/mixed_math.c
+./build/default/minicc --check examples/mixed_math.c
 
 # 解释执行示例程序
-./out/build/debug/minicc --run examples/fibonacci.c
-./out/build/debug/minicc --run examples/primes.c
+./build/default/minicc --run examples/fibonacci.c
+./build/default/minicc --run examples/primes.c
 
 # 解释执行并额外打印 main() 返回值
-./out/build/debug/minicc --run --print-result examples/fibonacci.c
+./build/default/minicc --run --print-result examples/fibonacci.c
 
 # 从标准输入执行
-printf 'int main() { print(40 + 2); return 0; }\n' | ./out/build/debug/minicc --run
+printf 'int main() { print(40 + 2); return 0; }\n' | ./build/default/minicc --run
 ```
