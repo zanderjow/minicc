@@ -1,10 +1,10 @@
 # minicc 项目总览与演进路线图
 
-本文档用于记录 `minicc` 在完成语言核心特性扩展（v0.2.0）后的现状总览，以及下一阶段向**字节码编译器与栈式虚拟机（v0.3.0）**演进的规划清单。
+本文档用于记录 `minicc` 在完成字节码编译器与栈式虚拟机（v0.3.0）后的现状总览与后续演进规划。
 
 ---
 
-## 一、当前目录结构（v0.2.0）
+## 一、当前目录结构（v0.3.0）
 
 ```text
 minicc/
@@ -19,25 +19,32 @@ minicc/
 │   └── primes.c                       # Phase 4.1 综合示例（for/break/continue/%/++/bool/void/多参 print）
 ├── include/minicc/
 │   ├── detail/
+│   │   ├── runtime_ops.h              # 共享运行时算术、溢出、类型转换与诊断工具
 │   │   └── utils.h                    # 内部共享工具（Overloaded、TransparentStringHash）
 │   ├── ast.h                          # 强类型 AST 节点（声明/语句/表达式，含行/列号）与 format_ast()
+│   ├── bytecode.h                     # 字节码指令集、模块结构与反汇编接口
+│   ├── compiler.h                     # AST → 字节码编译器接口
 │   ├── diagnostic.h                   # DiagnosticKind(Lexical/Syntactical/Semantic/Runtime)、Diagnostic 与格式化接口
 │   ├── token.h                        # TokenType (enum class)、Token（含行列号与解析后 int_value）
 │   ├── lexer.h                        # LexResult、Lexer（std::string_view 无状态扫描，追踪行/列号）
 │   ├── parser.h                       # ParseResult、Parser（递归下降 + Pratt 解析并产出 AST）
 │   ├── sema.h                         # TypeKind、SymbolTable、SemaResult、SemanticAnalyzer（语义分析）
-│   └── interpreter.h                  # Value、InterpreterOptions、RunResult、Interpreter（树遍历解释器）
+│   ├── interpreter.h                  # Value、InterpreterOptions、RunResult、Interpreter（树遍历解释器）
+│   └── vm.h                           # VirtualMachine（栈式字节码虚拟机）
 ├── src/
 │   ├── ast.cpp
+│   ├── bytecode.cpp
+│   ├── compiler.cpp
 │   ├── diagnostic.cpp
 │   ├── token.cpp
 │   ├── lexer.cpp
 │   ├── parser.cpp
 │   ├── sema.cpp
 │   ├── interpreter.cpp
-│   └── main.cpp                       # CLI 入口（支持 --tokens / --ast / --dump-ast / --check / --run / --print-result）
+│   ├── vm.cpp
+│   └── main.cpp                       # CLI 入口（支持 --tokens / --ast / --dump-ast / --check / --run / --disasm / --vm / --print-result）
 └── tests/
-    └── minicc_tests.cpp               # 单元测试（分 lexer / parser / sema / interpreter / errors 五组接入 CTest）
+    └── minicc_tests.cpp               # 单元测试（分 lexer / parser / sema / interpreter / vm / errors 六组接入 CTest）
 ```
 
 ### 当前能力边界
@@ -45,6 +52,8 @@ minicc/
 - **语法与 AST 层（Phase 1 + 4.1 完成）**：递归下降 + Pratt 解析器，产出强类型 AST（含 `ForStmt`、`BreakStmt`、`ContinueStmt`、复合赋值 `AssignExpr`、前/后缀 `UnaryExpr`、`bool`/`string` 字面量等），支持完整运算符优先级与结合性（后缀 `++`/`--` 高于前缀一元，复合赋值与 `=` 同级右结合）、悬空 `else`、嵌套块、形参/实参、逗号多变量声明、块内声明语句混排及语法错误恢复。
 - **语义分析层（Phase 2 + 4.1 完成）**：全链路 1-based 列号追踪与 `at line L, col C` 统一诊断格式；`SymbolTable` 支持全局/函数/块级/`for` 语句独立词法作用域与遮蔽；两遍 `SemanticAnalyzer` 预注册函数签名与内置多参 `print(...)`；支持 `bool → int → float` 隐式宽化、目标 `bool` 真值转换、禁止 `float → int` 隐式窄化、`void` 仅作返回类型与无值约束、`%` 仅整型、`++`/`--` 仅数值左值、循环深度校验与 `Error` 占位类型防级联误报。
 - **解释执行层与工程收尾（Phase 3 + 4.1 完成）**：树遍历解释器 `Interpreter`（`Value` 支持 `void`/`int`/`float`/`bool`/`string`，`ControlFlow` 支持 `Normal`/`Return`/`Break`/`Continue`/`Error`），支持 `for`（含 `continue` 先执行 `step`）、算术/取模/复合赋值/自增自减/关系/短路逻辑运算、整数溢出（含 `INT64_MIN % -1` 与 `++`/`--`）与除零检测、函数递归与相互递归、`void` 函数隐式正常返回、多参 `print(...)`（空格分隔、末尾换行，通过 `std::ostream*` 注入）、`main()` C99 隐式返回 `0` 及调用深度/执行步数保护。
+
+- **字节码编译器与栈式虚拟机（Phase 5 完成）**：与 `Interpreter` 共享 `detail/runtime_ops.h`，提供 34 条紧凑字节码指令、模块级常量池去重、两遍编译与全局 `<init>` 入口、局部变量帧槽位分配与块级复用、短路逻辑与循环 `break`/`continue` 跳转回填、`disassemble()` 反汇编、栈式 `VirtualMachine`（完整对齐除零、64 位溢出、`main()` 隐式返回、非 `void` 缺少 `return`、调用深度与步数保护），以及 `minicc_vm` 差分对拍测试。
 
 ### 常用构建与验证命令
 ```bash
@@ -55,12 +64,14 @@ cmake --build build/default
 # 运行单元测试
 ctest --test-dir build/default --output-on-failure
 
-# 运行主程序（stdin 或文件；支持 --tokens / --ast / --dump-ast / --check / --run / --print-result）
+# 运行主程序（stdin 或文件；支持 --tokens / --ast / --dump-ast / --check / --run / --disasm / --vm / --print-result）
 ./build/default/minicc --tokens examples/fibonacci.c
 ./build/default/minicc --ast examples/fibonacci.c
 ./build/default/minicc --check examples/mixed_math.c
 ./build/default/minicc --run examples/fibonacci.c
 ./build/default/minicc --run --print-result examples/fibonacci.c
+./build/default/minicc --disasm examples/primes.c
+./build/default/minicc --vm --print-result examples/fibonacci.c
 ```
 
 ---
@@ -113,18 +124,18 @@ ctest --test-dir build/default --output-on-failure
 - [x] 基础类型与输出：`void`（仅作返回类型、支持 `return;` 与末尾自动返回）、`bool`（`true`/`false`、`bool → int → float` 宽化与目标 `bool` 真值转换）、只读字符串字面量 `"..."`（含常见转义与词法错误检查）与多参数内置 `print(...)`。
 - [x] 补齐 5 组 CTest 单元测试与综合示例 `examples/primes.c`，定版为 **v0.2.0**。
 
-### Phase 5（v0.3.0）：字节码编译器与栈式虚拟机（下一阶段目标）
+### Phase 5（v0.3.0）：字节码编译器与栈式虚拟机（已完成）
 在现有前端（`Lexer → Parser → Sema`）之后新增字节码后端，形成**树遍历解释器 + 字节码虚拟机**双执行引擎架构：
 
-- [ ] **字节码指令集与反汇编器**（建议新增 `include/minicc/bytecode.h` / `src/bytecode.cpp`）
+- [x] **字节码指令集与反汇编器**（`include/minicc/bytecode.h` / `src/bytecode.cpp`）
   - 设计紧凑指令集（常量池加载、全局/局部槽位读写、算术/取模/比较/逻辑/类型转换、无条件与条件跳转、函数调用、多参 `print` 与返回），携带指令源码行/列信息与 `disassemble()` 格式化输出。
-- [ ] **AST → 字节码编译器**（建议新增 `include/minicc/compiler.h` / `src/compiler.cpp`）
+- [x] **AST → 字节码编译器**（`include/minicc/compiler.h` / `src/compiler.cpp`）
   - 编译期完成局部变量栈槽位（`slot`）分配与作用域生命周期管理，消除运行时哈希表变量查找。
   - 实现短路逻辑（`&&`/`||`）、`if`/`else`、`while`/`for`（含 `break`/`continue` 跳转回填）与全局初始化入口编译。
-- [ ] **栈式虚拟机（Stack VM）**（建议新增 `include/minicc/vm.h` / `src/vm.cpp`）
-  - 复用 `Value`、`InterpreterOptions`（输出流注入、调用栈深度、最大指令步数）与 `RunResult`。
+- [x] **栈式虚拟机（Stack VM）**（`include/minicc/vm.h` / `src/vm.cpp`）
+  - 复用 `Value`、`InterpreterOptions`（输出流注入、调用栈深度、最大指令步数）、`RunResult` 与 `detail/runtime_ops.h`。
   - 完整对齐解释器运行时语义（除零、64 位整数溢出、`main()` 隐式返回 `0`、普通非 `void` 函数缺少 `return` 检测等）。
-- [ ] **CLI 与差分测试**：
+- [x] **CLI 与差分测试**：
   - CLI 新增 `--disasm`（打印字节码反汇编）与 `--vm`（用字节码虚拟机执行，兼容 `--print-result`）。
   - 新增第 6 组 CTest `minicc_vm`，对覆盖全部特性的测试程序执行 **Interpreter vs VM 差分对拍测试**（输出、返回值、错误类型一致）。
 

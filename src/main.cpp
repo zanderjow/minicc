@@ -10,12 +10,15 @@
 #include <vector>
 
 #include "minicc/ast.h"
+#include "minicc/bytecode.h"
+#include "minicc/compiler.h"
 #include "minicc/diagnostic.h"
 #include "minicc/interpreter.h"
 #include "minicc/lexer.h"
 #include "minicc/parser.h"
 #include "minicc/sema.h"
 #include "minicc/token.h"
+#include "minicc/vm.h"
 
 namespace {
 
@@ -24,6 +27,8 @@ enum class CliMode : std::uint8_t {
     DumpTokens,
     Check,
     Run,
+    Disasm,
+    Vm,
 };
 
 struct CliOptions {
@@ -39,15 +44,17 @@ struct CliOptions {
 }
 
 void print_usage(std::ostream& out) {
-    out << "Usage: minicc [--tokens | --ast | --dump-ast | --check | --run] "
-           "[--print-result] [source_file | -]\n"
+    out << "Usage: minicc [--tokens | --ast | --dump-ast | --check | --run | "
+           "--disasm | --vm] [--print-result] [source_file | -]\n"
         << "  --tokens        Run lexer and print tokens.\n"
         << "  --ast           Alias for --dump-ast.\n"
         << "  --dump-ast      Run lex/parse/sema and print the AST (default).\n"
         << "  --check         Run lex/parse/sema checks without printing AST.\n"
         << "  --run           Run lex/parse/sema and execute main().\n"
+        << "  --disasm        Compile to bytecode and print disassembly.\n"
+        << "  --vm            Compile to bytecode and execute on stack VM.\n"
         << "  --print-result  Print main() return value to stdout (requires "
-           "--run).\n"
+           "--run or --vm).\n"
         << "  Reads source code from stdin when no file or '-' is given.\n";
 }
 
@@ -77,6 +84,12 @@ void print_usage(std::ostream& out) {
     }
     if (arg == "--run") {
         return CliMode::Run;
+    }
+    if (arg == "--disasm") {
+        return CliMode::Disasm;
+    }
+    if (arg == "--vm") {
+        return CliMode::Vm;
     }
     return std::nullopt;
 }
@@ -114,8 +127,9 @@ void print_usage(std::ostream& out) {
         }
         options.input_path = arg;
     }
-    if (options.print_result && options.mode != CliMode::Run) {
-        std::cerr << "Error: '--print-result' requires '--run'.\n";
+    if (options.print_result && options.mode != CliMode::Run &&
+        options.mode != CliMode::Vm) {
+        std::cerr << "Error: '--print-result' requires '--run' or '--vm'.\n";
         print_usage(std::cerr);
         return std::nullopt;
     }
@@ -213,6 +227,32 @@ int main(int argc, char* argv[]) {
             *parse_result.program,
             minicc::InterpreterOptions{.output = &std::cout});
         const minicc::RunResult run_result = interpreter.run();
+        if (!run_result.ok()) {
+            print_diagnostics(run_result.diagnostics, std::cerr);
+            return 1;
+        }
+        if (options->print_result && run_result.return_value.has_value() &&
+            !run_result.return_value->is_void()) {
+            std::cout << minicc::format_value(*run_result.return_value) << '\n';
+        }
+        return 0;
+    }
+
+    if (options->mode == CliMode::Disasm || options->mode == CliMode::Vm) {
+        const minicc::BytecodeCompiler compiler(*parse_result.program);
+        const minicc::CompileResult compile_result = compiler.compile();
+        if (!compile_result.ok()) {
+            print_diagnostics(compile_result.diagnostics, std::cerr);
+            return 1;
+        }
+        if (options->mode == CliMode::Disasm) {
+            std::cout << minicc::disassemble(*compile_result.module);
+            return 0;
+        }
+        const minicc::VirtualMachine vm(
+            *compile_result.module,
+            minicc::InterpreterOptions{.output = &std::cout});
+        const minicc::RunResult run_result = vm.run();
         if (!run_result.ok()) {
             print_diagnostics(run_result.diagnostics, std::cerr);
             return 1;

@@ -11,12 +11,15 @@
 #include <vector>
 
 #include "minicc/ast.h"
+#include "minicc/bytecode.h"
+#include "minicc/compiler.h"
 #include "minicc/diagnostic.h"
 #include "minicc/interpreter.h"
 #include "minicc/lexer.h"
 #include "minicc/parser.h"
 #include "minicc/sema.h"
 #include "minicc/token.h"
+#include "minicc/vm.h"
 
 namespace {
 
@@ -548,7 +551,7 @@ void test_lexical_errors(TestRunner& runner) {
         "int big = 99999999999999999999999999999;",
         "\"unterminated string",
         "\"bare\nnewline\"",
-        "\"bad\\qescape\"",
+        R"("bad\qescape")",
     };
 
     for (const std::string_view input : bad_inputs) {
@@ -1568,6 +1571,532 @@ void run_interpreter_suite(TestRunner& runner) {
     test_interpreter_runtime_errors(runner);
 }
 
+void expect_vm_matches_interpreter(
+    std::string_view source, std::string_view label, TestRunner& runner,
+    int line, minicc::InterpreterOptions options = {}) {
+    const AnalyzedProgram analyzed = analyze_source(source, runner, line);
+    runner.expect(analyzed.sema.ok(),
+                  std::string(label) + ": source should pass sema", line);
+    if (!analyzed.parsed.ok() || !analyzed.sema.ok()) {
+        return;
+    }
+
+    std::ostringstream interp_out;
+    minicc::InterpreterOptions interp_opts = options;
+    interp_opts.output = &interp_out;
+    const minicc::Interpreter interpreter(*analyzed.parsed.program, interp_opts);
+    const minicc::RunResult interp_res = interpreter.run();
+
+    const minicc::BytecodeCompiler compiler(*analyzed.parsed.program);
+    const minicc::CompileResult compiled = compiler.compile();
+    runner.expect(compiled.ok(),
+                  std::string(label) + ": source should compile cleanly", line);
+    if (!compiled.ok()) {
+        return;
+    }
+
+    std::ostringstream vm_out;
+    minicc::InterpreterOptions vm_opts = options;
+    vm_opts.output = &vm_out;
+    const minicc::VirtualMachine vm(*compiled.module, vm_opts);
+    const minicc::RunResult vm_res = vm.run();
+
+    runner.expect(vm_res.ok() == interp_res.ok(),
+                  std::string(label) + ": VM/Interpreter ok() mismatch", line);
+    runner.expect_eq_str(vm_out.str(), interp_out.str(),
+                         std::string(label) + " output", line);
+
+    if (interp_res.ok() && vm_res.ok()) {
+        runner.expect(vm_res.return_value == interp_res.return_value,
+                      std::string(label) +
+                          ": VM/Interpreter return_value mismatch",
+                      line);
+        return;
+    }
+
+    runner.expect(vm_res.diagnostics.size() == interp_res.diagnostics.size(),
+                  std::string(label) + ": diagnostic count mismatch", line);
+    if (!vm_res.diagnostics.empty() && !interp_res.diagnostics.empty()) {
+        runner.expect(vm_res.diagnostics[0].kind ==
+                          minicc::DiagnosticKind::Runtime,
+                      std::string(label) + ": VM diagnostic should be Runtime",
+                      line);
+        runner.expect_eq_str(vm_res.diagnostics[0].message,
+                             interp_res.diagnostics[0].message,
+                             std::string(label) + " diagnostic message", line);
+    }
+}
+
+void test_vm_disassembly_and_structure(TestRunner& runner) {
+    const std::string_view source =
+        "int counter = 1;\n"
+        "int add_one(int x) {\n"
+        "    return x + counter;\n"
+        "}\n"
+        "int main() {\n"
+        "    print(\"val\", add_one(41));\n"
+        "    return 0;\n"
+        "}\n";
+
+    const AnalyzedProgram analyzed = analyze_source(source, runner, __LINE__);
+    runner.expect(analyzed.sema.ok(), "disasm sample should pass sema",
+                  __LINE__);
+    if (!analyzed.parsed.ok() || !analyzed.sema.ok()) {
+        return;
+    }
+    const minicc::BytecodeCompiler compiler(*analyzed.parsed.program);
+    const minicc::CompileResult compiled = compiler.compile();
+    runner.expect(compiled.ok(), "disasm sample should compile", __LINE__);
+    if (!compiled.ok()) {
+        return;
+    }
+    const std::string dis = minicc::disassemble(*compiled.module);
+    runner.expect(dis.find(".constants") != std::string::npos,
+                  "disassembly should contain .constants", __LINE__);
+    runner.expect(dis.find(".globals") != std::string::npos,
+                  "disassembly should contain .globals", __LINE__);
+    runner.expect(dis.find(".function <init>") != std::string::npos,
+                  "disassembly should contain <init>", __LINE__);
+    runner.expect(dis.find(".function add_one") != std::string::npos,
+                  "disassembly should contain add_one", __LINE__);
+    runner.expect(dis.find(".function main") != std::string::npos,
+                  "disassembly should contain main", __LINE__);
+    runner.expect(dis.find("STORE_GLOBAL") != std::string::npos,
+                  "disassembly should contain STORE_GLOBAL", __LINE__);
+    runner.expect(dis.find("CALL") != std::string::npos,
+                  "disassembly should contain CALL", __LINE__);
+    runner.expect(dis.find("PRINT") != std::string::npos,
+                  "disassembly should contain PRINT", __LINE__);
+    runner.expect(dis.find("string \"val\"") != std::string::npos,
+                  "disassembly should show escaped string constant", __LINE__);
+
+    const std::string_view no_main = "int helper(int a) { return a * 2; }\n";
+    const AnalyzedProgram no_main_analyzed =
+        analyze_source(no_main, runner, __LINE__);
+    if (no_main_analyzed.parsed.ok() && no_main_analyzed.sema.ok()) {
+        const minicc::BytecodeCompiler nm_compiler(*no_main_analyzed.parsed.program);
+        const minicc::CompileResult nm_compiled = nm_compiler.compile();
+        runner.expect(nm_compiled.ok(),
+                      "library module without main should compile for disasm",
+                      __LINE__);
+        if (nm_compiled.ok()) {
+            const std::string nm_dis = minicc::disassemble(*nm_compiled.module);
+            runner.expect(nm_dis.find(".function <init>") == std::string::npos,
+                          "module without globals should omit <init>",
+                          __LINE__);
+            runner.expect(nm_dis.find("MISSING_RETURN") != std::string::npos,
+                          "non-void function epilogue should emit "
+                          "MISSING_RETURN",
+                          __LINE__);
+        }
+    }
+}
+
+void test_vm_differential_arithmetic_and_types(TestRunner& runner) {
+    const std::string_view source =
+        "int gx = 10;\n"
+        "int mutate_gx() {\n"
+        "    gx += 7;\n"
+        "    return 5;\n"
+        "}\n"
+        "int main() {\n"
+        "    int a = 1 + 2 * 3 - 4 / 2 + 17 % 5;\n"
+        "    int neg = -a;\n"
+        "    int b = !0 + !5 + true + false;\n"
+        "    float z = -0.0;\n"
+        "    float f = a;\n"
+        "    f += 2;\n"
+        "    f -= 0.5;\n"
+        "    f *= 2;\n"
+        "    f /= 3;\n"
+        "    int x = 10;\n"
+        "    x += 5;\n"
+        "    x -= 3;\n"
+        "    x *= 2;\n"
+        "    x /= 4;\n"
+        "    x %= 4;\n"
+        "    int p1 = x++;\n"
+        "    int p2 = ++x;\n"
+        "    int p3 = x--;\n"
+        "    int p4 = --x;\n"
+        "    float fp1 = f++;\n"
+        "    float fp2 = --f;\n"
+        "    gx += mutate_gx();\n"
+        "    int c1 = 0;\n"
+        "    int c2 = 0;\n"
+        "    int c3 = c1 = c2 = 9;\n"
+        "    bool cmp = (a == 7) && (a != 6) && (a < 8) && (a <= 7) && "
+        "(a > 6) && (a >= 7);\n"
+        "    bool b_from_f = -2.5;\n"
+        "    bool b_from_z = z;\n"
+        "    print(z, a, neg, b, gx, c1, c2, c3, cmp, b_from_f, b_from_z);\n"
+        "    print(p1, p2, p3, p4, fp1, fp2);\n"
+        "    return gx + p1 + p2 + p3 + p4 + cmp + b_from_f + (!b_from_z);\n"
+        "}\n";
+    expect_vm_matches_interpreter(source, "arithmetic and types", runner,
+                                  __LINE__);
+}
+
+void test_vm_differential_control_flow_and_short_circuit(TestRunner& runner) {
+    const std::string_view source =
+        "int side_effect = 0;\n"
+        "bool bump() {\n"
+        "    side_effect++;\n"
+        "    return true;\n"
+        "}\n"
+        "int main() {\n"
+        "    bool s1 = 0 && (1 / 0) && bump();\n"
+        "    bool s2 = 1 || (1 / 0) || bump();\n"
+        "    bool s3 = 1 && 2.5;\n"
+        "    bool s4 = 0 || 3.5;\n"
+        "    int total = 0;\n"
+        "    if (s1) total += 1000; else if (s2) total += 10;\n"
+        "    int i = 0;\n"
+        "    while (i < 10) {\n"
+        "        i++;\n"
+        "        if (i % 2 == 1) continue;\n"
+        "        total += i;\n"
+        "        if (i == 6) break;\n"
+        "    }\n"
+        "    for (int j = 0; j < 6; j++) {\n"
+        "        if (j == 2) continue;\n"
+        "        for (int k = 0; k < 4; k++) {\n"
+        "            if (k == 1) continue;\n"
+        "            if (k == 3) break;\n"
+        "            total += j * 10 + k;\n"
+        "        }\n"
+        "    }\n"
+        "    int u = 0;\n"
+        "    for (;;) {\n"
+        "        u++;\n"
+        "        if (u == 2) continue;\n"
+        "        if (u > 4) break;\n"
+        "        total += u;\n"
+        "    }\n"
+        "    print(s1, s2, s3, s4, side_effect, total);\n"
+        "    return total + side_effect;\n"
+        "}\n";
+    expect_vm_matches_interpreter(source, "control flow and short circuit",
+                                  runner, __LINE__);
+}
+
+void test_vm_differential_scoping_slots_and_globals(TestRunner& runner) {
+    const std::string_view source =
+        "int seed() { return 10; }\n"
+        "int g1 = seed();\n"
+        "int g2 = g1 * 2;\n"
+        "int g3;\n"
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    float acc = 0.0;\n"
+        "    {\n"
+        "        float x = x + 1.5;\n"
+        "        acc += x;\n"
+        "        int g1 = 99;\n"
+        "        print(x, g1);\n"
+        "    }\n"
+        "    {\n"
+        "        int reused = 42;\n"
+        "        print(reused);\n"
+        "    }\n"
+        "    {\n"
+        "        int reused2 = 7;\n"
+        "        print(reused2);\n"
+        "    }\n"
+        "    int reset_sum = 0;\n"
+        "    for (int i = 0; i < 3; i++) {\n"
+        "        int fresh;\n"
+        "        fresh += 1;\n"
+        "        {\n"
+        "            int i = fresh * 10;\n"
+        "            reset_sum += i;\n"
+        "        }\n"
+        "        reset_sum += fresh + i;\n"
+        "    }\n"
+        "    print(x, g1, g2, g3, acc, reset_sum);\n"
+        "    return g1 + g2 + g3 + reset_sum + x;\n"
+        "}\n";
+    expect_vm_matches_interpreter(source, "scoping, slots, and globals", runner,
+                                  __LINE__);
+}
+
+void test_vm_differential_functions_and_recursion(TestRunner& runner) {
+    const std::string_view recursive_src =
+        "int fib(int n) {\n"
+        "    if (n <= 1) return n;\n"
+        "    return fib(n - 1) + fib(n - 2);\n"
+        "}\n"
+        "int is_even(int n) {\n"
+        "    if (n == 0) return 1;\n"
+        "    return is_odd(n - 1);\n"
+        "}\n"
+        "int is_odd(int n) {\n"
+        "    if (n == 0) return 0;\n"
+        "    return is_even(n - 1);\n"
+        "}\n"
+        "void log_line(int id, float v, bool ok) {\n"
+        "    if (id < 0) return;\n"
+        "    print(\"id\\t=\", id, \"v=\", v, \"ok=\", ok);\n"
+        "}\n"
+        "int main() {\n"
+        "    int f = fib(8);\n"
+        "    log_line(-1, 0.0, false);\n"
+        "    log_line(f, 3.5, is_even(6) && !is_odd(6));\n"
+        "    return f + is_even(4) + is_odd(5);\n"
+        "}\n";
+    expect_vm_matches_interpreter(recursive_src, "functions and recursion",
+                                  runner, __LINE__);
+
+    expect_vm_matches_interpreter("int main() { print(1); }\n",
+                                  "int main implicit return", runner, __LINE__);
+    expect_vm_matches_interpreter("float main() { print(2); }\n",
+                                  "float main implicit return", runner,
+                                  __LINE__);
+    expect_vm_matches_interpreter("bool main() { print(3); }\n",
+                                  "bool main implicit return", runner,
+                                  __LINE__);
+    expect_vm_matches_interpreter("void main() { print(\"void\"); }\n",
+                                  "void main implicit return", runner,
+                                  __LINE__);
+
+    const std::string_view primes_src =
+        "bool is_prime(int n) {\n"
+        "    if (n < 2) return false;\n"
+        "    if (n == 2) return true;\n"
+        "    if (n % 2 == 0) return false;\n"
+        "    for (int d = 3; d * d <= n; d += 2) {\n"
+        "        if (n % d == 0) return false;\n"
+        "    }\n"
+        "    return true;\n"
+        "}\n"
+        "void report_prime(int index, int value) {\n"
+        "    print(\"prime\", index, \"=\", value);\n"
+        "}\n"
+        "int main() {\n"
+        "    int count = 0;\n"
+        "    int sum = 0;\n"
+        "    for (int n = 2; n <= 30; n++) {\n"
+        "        if (!is_prime(n)) continue;\n"
+        "        ++count;\n"
+        "        sum += n;\n"
+        "        report_prime(count, n);\n"
+        "        if (count == 10) break;\n"
+        "    }\n"
+        "    print(\"total count:\", count, \"sum:\", sum, \"done:\", "
+        "count == 10);\n"
+        "    return count;\n"
+        "}\n";
+    expect_vm_matches_interpreter(primes_src, "primes end-to-end", runner,
+                                  __LINE__);
+}
+
+void test_vm_differential_runtime_errors(TestRunner& runner) {
+    expect_vm_matches_interpreter("int main() { return 10 / (2 - 2); }\n",
+                                  "int div by zero", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { float x = 1.0 / 0.0; return 0; }\n", "float div by zero",
+        runner, __LINE__);
+    expect_vm_matches_interpreter("int main() { return 10 % 0; }\n",
+                                  "int mod by zero", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { int m = 9223372036854775807; return m + 1; }\n",
+        "int add overflow", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { int m = -9223372036854775807 - 1; return m - 1; }\n",
+        "int sub overflow", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { int m = 9223372036854775807; return m * 2; }\n",
+        "int mul overflow", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { int m = -9223372036854775807 - 1; return m / -1; }\n",
+        "int div overflow", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { int m = -9223372036854775807 - 1; return m % -1; }\n",
+        "int mod overflow", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { int m = -9223372036854775807 - 1; return -m; }\n",
+        "int negate overflow", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { int m = 9223372036854775807; ++m; return 0; }\n",
+        "int pre-inc overflow", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int main() { int m = -9223372036854775807 - 1; --m; return 0; }\n",
+        "int pre-dec overflow", runner, __LINE__);
+    expect_vm_matches_interpreter("int helper() { return 1; }\n",
+                                  "missing main", runner, __LINE__);
+    expect_vm_matches_interpreter("int main(int argc) { return argc; }\n",
+                                  "main with params", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int foo(int x) {\n"
+        "    if (x > 0) return 1;\n"
+        "}\n"
+        "int main() { return foo(0); }\n",
+        "missing return in non-void function", runner, __LINE__);
+    expect_vm_matches_interpreter(
+        "int boom(int n) { return boom(n + 1); }\n"
+        "int main() { return boom(0); }\n",
+        "max call depth exceeded", runner, __LINE__,
+        minicc::InterpreterOptions{
+            .output = nullptr, .max_call_depth = 32, .max_steps = 100'000});
+    expect_vm_matches_interpreter(
+        "int main() { while (1) { } return 0; }\n", "max steps exceeded",
+        runner, __LINE__,
+        minicc::InterpreterOptions{
+            .output = nullptr, .max_call_depth = 64, .max_steps = 200});
+
+    // Un-sema'd runtime narrowing error should match line and column.
+    const std::string_view bad_return =
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    return 1.5;\n"
+        "}\n";
+    const minicc::ParseResult parsed =
+        parse_source(bad_return, runner, __LINE__);
+    if (parsed.ok()) {
+        const minicc::BytecodeCompiler compiler(*parsed.program);
+        const minicc::CompileResult compiled = compiler.compile();
+        runner.expect(compiled.ok(), "un-sema'd bad_return should compile",
+                      __LINE__);
+        if (compiled.ok()) {
+            const minicc::VirtualMachine vm(*compiled.module);
+            const minicc::RunResult vm_run = vm.run();
+            runner.expect(!vm_run.ok(),
+                          "VM should reject float-to-int return narrowing",
+                          __LINE__);
+            if (!vm_run.diagnostics.empty()) {
+                runner.expect_eq_str(
+                    vm_run.diagnostics[0].message,
+                    "cannot narrow 'float' value to 'int'",
+                    "VM return narrowing message", __LINE__);
+                runner.expect(vm_run.diagnostics[0].line == 3,
+                              "VM narrowing error line should be 3", __LINE__);
+                runner.expect(vm_run.diagnostics[0].column == 5,
+                              "VM narrowing error col should be 5", __LINE__);
+            }
+        }
+    }
+}
+
+void test_vm_review_edge_cases(TestRunner& runner) {
+    // Global initializer calling a function must not consume a user call frame.
+    expect_vm_matches_interpreter(
+        "int f() { return 7; }\n"
+        "int g = f();\n"
+        "int main() { return g; }\n",
+        "global init call with max_call_depth = 1", runner, __LINE__,
+        minicc::InterpreterOptions{
+            .output = nullptr, .max_call_depth = 1, .max_steps = 10'000});
+
+    // for (;;) without condition or step should still report source location.
+    const std::string_view bare_for =
+        "int main() {\n"
+        "    for (;;) {}\n"
+        "    return 0;\n"
+        "}\n";
+    const AnalyzedProgram bare_for_analyzed =
+        analyze_source(bare_for, runner, __LINE__);
+    if (bare_for_analyzed.parsed.ok() && bare_for_analyzed.sema.ok()) {
+        const minicc::BytecodeCompiler compiler(*bare_for_analyzed.parsed.program);
+        const minicc::CompileResult compiled = compiler.compile();
+        runner.expect(compiled.ok(), "bare for loop should compile", __LINE__);
+        if (compiled.ok()) {
+            const minicc::VirtualMachine vm(
+                *compiled.module,
+                minicc::InterpreterOptions{.output = nullptr,
+                                           .max_call_depth = 64,
+                                           .max_steps = 50});
+            const minicc::RunResult res = vm.run();
+            runner.expect(!res.ok(), "bare for loop should hit step limit",
+                          __LINE__);
+            if (!res.diagnostics.empty()) {
+                runner.expect_eq_str(res.diagnostics[0].message,
+                                     "execution step limit exceeded",
+                                     "bare for step limit message", __LINE__);
+                runner.expect(res.diagnostics[0].line > 0 &&
+                                  res.diagnostics[0].column > 0,
+                              "bare for step limit should preserve location",
+                              __LINE__);
+            }
+        }
+    }
+
+    // Crafted bytecode: POP on empty operand stack with 1 local slot must fail.
+    {
+        minicc::BytecodeModule mod;
+        minicc::FunctionChunk fn;
+        fn.name = "main";
+        fn.return_type = minicc::TypeKind::Void;
+        fn.max_locals = 1;
+        fn.line = 1;
+        fn.column = 1;
+        (void)fn.emit(minicc::OpCode::Pop, 0, 1, 1);
+        (void)fn.emit(minicc::OpCode::ReturnVoid, 0, 1, 1);
+        mod.functions.push_back(std::move(fn));
+        mod.main_function_id = 0;
+
+        const minicc::VirtualMachine vm(mod);
+        const minicc::RunResult res = vm.run();
+        runner.expect(!res.ok(), "POP with no operands must fail underflow",
+                      __LINE__);
+        if (!res.diagnostics.empty()) {
+            runner.expect_eq_str(res.diagnostics[0].message, "stack underflow",
+                                 "operand stack underflow message", __LINE__);
+        }
+    }
+
+    // Crafted bytecode: jump target == code.size() must fail immediately.
+    {
+        minicc::BytecodeModule mod;
+        minicc::FunctionChunk fn;
+        fn.name = "main";
+        fn.return_type = minicc::TypeKind::Void;
+        fn.line = 1;
+        fn.column = 1;
+        (void)fn.emit(minicc::OpCode::Jump, 2, 1, 1);
+        (void)fn.emit(minicc::OpCode::ReturnVoid, 0, 1, 1);
+        mod.functions.push_back(std::move(fn));
+        mod.main_function_id = 0;
+
+        const minicc::VirtualMachine vm(mod);
+        const minicc::RunResult res = vm.run();
+        runner.expect(!res.ok(), "jump target == code.size() must fail",
+                      __LINE__);
+        if (!res.diagnostics.empty()) {
+            runner.expect_eq_str(res.diagnostics[0].message,
+                                 "jump target out of bounds",
+                                 "jump bounds message", __LINE__);
+        }
+    }
+
+    // Un-sema'd call arity mismatch should fail cleanly in BytecodeCompiler.
+    const std::string_view bad_arity =
+        "int f(int x) { return x; }\n"
+        "int main() { return f(1, 2); }\n";
+    const minicc::ParseResult bad_arity_parsed =
+        parse_source(bad_arity, runner, __LINE__);
+    if (bad_arity_parsed.ok()) {
+        const minicc::BytecodeCompiler compiler(*bad_arity_parsed.program);
+        const minicc::CompileResult compiled = compiler.compile();
+        runner.expect(!compiled.ok(), "un-sema'd arity mismatch must fail",
+                      __LINE__);
+        runner.expect(
+            has_diagnostic_containing(
+                compiled.diagnostics,
+                "function 'f' expects 1 argument(s), but got 2"),
+            "compiler should report arity mismatch", __LINE__);
+    }
+}
+
+void run_vm_suite(TestRunner& runner) {
+    test_vm_disassembly_and_structure(runner);
+    test_vm_differential_arithmetic_and_types(runner);
+    test_vm_differential_control_flow_and_short_circuit(runner);
+    test_vm_differential_scoping_slots_and_globals(runner);
+    test_vm_differential_functions_and_recursion(runner);
+    test_vm_differential_runtime_errors(runner);
+    test_vm_review_edge_cases(runner);
+}
+
 void run_error_suite(TestRunner& runner) {
     test_lexical_errors(runner);
     test_syntactical_errors(runner);
@@ -1588,6 +2117,8 @@ int main(int argc, char* argv[]) {
         run_sema_suite(runner);
     } else if (suite == "interpreter") {
         run_interpreter_suite(runner);
+    } else if (suite == "vm") {
+        run_vm_suite(runner);
     } else if (suite == "errors") {
         run_error_suite(runner);
     } else if (suite == "all") {
@@ -1595,6 +2126,7 @@ int main(int argc, char* argv[]) {
         run_parser_suite(runner);
         run_sema_suite(runner);
         run_interpreter_suite(runner);
+        run_vm_suite(runner);
         run_error_suite(runner);
     } else {
         std::cerr << "Unknown test suite: " << suite << '\n';
